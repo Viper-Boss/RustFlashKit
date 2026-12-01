@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""“Wi-Fi 重连”页：经 USB 网络连设备 Edge，用工具自己的已授权密钥登录后试连接新 Wi-Fi。"""
+"""通过 USB 创建管理员、登录和试连接 Wi-Fi。"""
 import hashlib
 import threading
 import tkinter as tk
+import unicodedata
 import uuid
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
-from . import edge, edge_store, theme
+from . import edge, edge_store, owner_setup, theme
 
 POLL_MS = 3000
 
@@ -15,15 +16,18 @@ class WifiTab:
     def __init__(self, tabs, app):
         self.app = app
         self.session = None
+        self.tool_session = None
+        self.owner_device = None
+        self.owner_busy = False
         self.trial = None
         self.pending_begin = None  # (ssid, passphrase, idempotency_key)：结果不明时用同一编号重新查询
         self.networks = []
         frame = ttk.Frame(tabs)
-        tabs.add(frame, text='Wi-Fi 重连')
+        tabs.add(frame, text='USB 首次设置 / Wi-Fi')
         ttk.Label(frame, wraplength=840, justify='left', text=(
-            '用 USB 线连接棒子和电脑，电脑上的 USB 网卡需设为 10.55.0.1/29（见 README）。'
-            '首次使用：连接并核对设备 → 在设备网页（主人登录）打开配对窗口 → 点“申请授权” → 在网页上批准工具。'
-            '之后每次只需“登录”。试连接 45 秒内不确认会自动恢复原网络。')).pack(anchor='w', padx=6, pady=4)
+            'USB 连接后先点「连接并核对设备」。新棒子点「创建管理员」，已有管理员点「管理员密码登录」。'
+            '试连成功后点「确认保存」。以后用同一账号在网页上管理。'
+            '已授权的工具钥匙仍可直接登录。')).pack(anchor='w', padx=6, pady=4)
 
         row = ttk.Frame(frame)
         row.pack(fill='x', padx=6, pady=2)
@@ -35,11 +39,19 @@ class WifiTab:
         self.connect_button.pack(side='left', padx=4)
         self.pair_button = ttk.Button(row, text='申请授权', command=self.pair, state='disabled')
         self.pair_button.pack(side='left', padx=4)
-        self.login_button = ttk.Button(row, text='登录', command=self.login, state='disabled')
+        self.login_button = ttk.Button(row, text='工具钥匙登录', command=self.login, state='disabled')
         self.login_button.pack(side='left', padx=4)
         ttk.Button(row, text='忘记此设备', command=self.forget).pack(side='right')
         self.device_label = ttk.Label(frame, text='未连接')
         self.device_label.pack(anchor='w', padx=6)
+        owner_actions = ttk.Frame(frame)
+        owner_actions.pack(fill='x', padx=6, pady=4)
+        self.owner_create_button = ttk.Button(owner_actions, text='创建管理员', state='disabled',
+                                              command=lambda: self.owner_login(create=True))
+        self.owner_create_button.pack(side='left')
+        self.owner_login_button = ttk.Button(owner_actions, text='管理员密码登录', state='disabled',
+                                             command=self.owner_login)
+        self.owner_login_button.pack(side='left', padx=4)
 
         body = ttk.Frame(frame)
         body.pack(fill='both', expand=True, padx=6, pady=4)
@@ -79,15 +91,21 @@ class WifiTab:
             try:
                 result = work()
             except Exception as err:  # 把错误交回界面线程显示
-                self.app.root.after(0, lambda: self.failed(label, err))
+                self.app.root.after(0, lambda error=err: self.failed(label, error))
                 return
             self.app.root.after(0, lambda: done(result))
         threading.Thread(target=run, daemon=True).start()
 
     def failed(self, label, err):
+        if label in ('创建管理员', '管理员密码登录'):
+            self.owner_busy = False
+            self.update_owner_buttons()
         self.app.append_log(f'{label}失败：{err}')
         self.app.banner.say('worried')
         if isinstance(err, edge.Uncertain):
+            if label == '创建管理员':
+                messagebox.showwarning('创建结果未确认', str(err))
+                return
             self.state_label.config(text='结果不明：请求可能已到达设备。只能“重新查询”，不会自动重做。设备 45 秒计时回退仍有效。')
             self.query_button.config(state='normal')
             return
@@ -101,8 +119,16 @@ class WifiTab:
         self.list_button.config(state=state)
         self.begin_button.config(state=state)
 
+    def update_owner_buttons(self):
+        device = self.owner_device
+        state = 'normal' if not self.owner_busy and device and device['address'] == edge.DEFAULT_ADDRESS else 'disabled'
+        self.owner_create_button.config(state=state)
+        self.owner_login_button.config(state=state)
+
     # ---------- 设备核对 ----------
     def connect(self):
+        if self.owner_busy:
+            return
         address = self.address.get().strip()
 
         def work():
@@ -111,7 +137,7 @@ class WifiTab:
             digest = hashlib.sha256(der).hexdigest()
             saved = edge_store.load_device()
             if saved and saved['cert_sha256'] == digest:
-                return 'known', saved
+                return 'known', {**saved, 'address': address}
             if saved:
                 raise edge.PinMismatch('这台设备的证书和已信任的不一致。若确实换了设备或重装了系统，先点“忘记此设备”。')
             origin = edge.origin_from_certificate(der, probe.port)
@@ -130,38 +156,96 @@ class WifiTab:
                 if not ok:
                     return
                 device = edge_store.save_device(device['address'], device['origin'], device['cert_sha256'], device['device_public_key'])
-            self.session = edge.Session(self.transport(device), device['device_public_key'], edge_store.load_or_create_key())
+            self.tool_session = edge.Session(
+                self.transport(device), device['device_public_key'], edge_store.load_or_create_key())
+            self.session = self.tool_session
+            self.owner_device = device
             self.device_label.config(text=f'已连接：{device["origin"]}  证书 {device["cert_sha256"][:16]}…  设备公钥 {device["device_public_key"][:16]}…')
             self.pair_button.config(state='normal')
             self.login_button.config(state='normal')
+            self.logged_in(False)
+            self.update_owner_buttons()
             self.app.append_log('设备已核对')
             self.app.banner.say('wifi')
 
         self.background(work, done, '连接设备')
 
     def forget(self):
+        if self.owner_busy:
+            return
         if messagebox.askyesno('忘记设备', '删除本机保存的设备证书指纹和设备公钥？（工具私钥保留）'):
             edge_store.forget_device()
             self.session = None
+            self.tool_session = None
+            self.owner_device = None
             self.logged_in(False)
             self.pair_button.config(state='disabled')
             self.login_button.config(state='disabled')
+            self.update_owner_buttons()
             self.device_label.config(text='未连接')
 
     def pair(self):
+        session = self.tool_session
+
         def done(pairing_id):
-            public = self.session.public.hex()
+            if self.tool_session is not session:
+                return
+            public = session.public.hex()
             text = (f'已提交授权申请。请在设备网页（主人登录）批准：\n\n申请编号：{pairing_id}\n工具公钥：{public}\n'
-                    f'申请权限：{", ".join(edge.TOOL_SCOPES)}\n\n请核对编号和公钥一致后再批准。批准后点“登录”。')
+                    f'申请权限：{", ".join(edge.TOOL_SCOPES)}\n\n请核对编号和公钥一致后再批准。批准后点「工具钥匙登录」。')
             self.app.append_log(text.replace('\n\n', '\n'))
             messagebox.showinfo('等待主人批准', text)
-        self.background(self.session.pair, done, '申请授权')
+        self.background(session.pair, done, '申请授权')
 
     def login(self):
+        session = self.tool_session
+
         def done(_token):
+            if self.tool_session is not session:
+                return
+            self.session = session
             self.app.append_log('工具已登录（会话 15 分钟）')
             self.logged_in(True)
-        self.background(self.session.login, done, '登录')
+        self.background(session.login, done, '登录')
+
+    def owner_login(self, create=False):
+        device = self.owner_device
+        if self.owner_busy or not device or device['address'] != edge.DEFAULT_ADDRESS:
+            return
+        title = '创建管理员' if create else '管理员密码登录'
+        name = simpledialog.askstring(title, '用户名', parent=self.app.root)
+        if name is None:
+            return
+        password = simpledialog.askstring(title, '密码', show='•', parent=self.app.root)
+        if password is None:
+            return
+        if create:
+            confirmation = simpledialog.askstring(title, '再输入一次密码', show='•', parent=self.app.root)
+            if confirmation is None:
+                return
+            if unicodedata.normalize('NFC', password) != unicodedata.normalize('NFC', confirmation):
+                messagebox.showwarning(title, '两次密码输入不同。')
+                return
+
+        self.owner_busy = True
+        self.update_owner_buttons()
+
+        def work():
+            return owner_setup.open_owner_session(self.transport(device), device['device_public_key'],
+                                                  name, password, create=create)
+
+        def done(session):
+            self.owner_busy = False
+            self.update_owner_buttons()
+            if self.owner_device is not device:
+                return
+            self.session = session
+            self.logged_in(True)
+            self.owner_create_button.config(state='disabled')
+            self.app.append_log('管理员已登录，可以选择网络并试连接。')
+            self.load_networks()
+
+        self.background(work, done, title)
 
     # ---------- Wi-Fi ----------
     def load_networks(self):

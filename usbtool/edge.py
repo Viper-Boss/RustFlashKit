@@ -3,7 +3,7 @@
 
 协议与校验规则对应 RustSimHub crates/wire/src/auth.rs 和 crates/edge/src/web/proof.js：
 设备返回签名过的 transcript 原始字节，客户端先用已核对的设备公钥验签、逐字段核对，再对**原始字节**签名。
-只实现 pair/login 两种用途，不提供任意签名。经 USB 网络连接时用证书指纹钉住，不依赖系统 CA。
+只实现配对、登录和首个管理员创建，不提供任意签名。经 USB 网络连接时用证书指纹钉住，不依赖系统 CA。
 """
 import hashlib
 import http.client
@@ -59,7 +59,7 @@ def prove(challenge, device_key, client_public, sign, purpose, scopes=(), expect
     """校验设备挑战并返回签名（字节列表）。device_key: cryptography Ed25519PublicKey。"""
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import serialization
-    if purpose not in ('pair', 'login'):
+    if purpose not in ('pair', 'login', 'bootstrap'):
         raise EdgeError('签名用途不支持')
     if not isinstance(challenge, dict) or set(challenge) != {'id', 'transcript', 'device_signature', 'expires_in_seconds'} \
             or not isinstance(challenge['id'], str) or not HEX64.match(challenge['id']) \
@@ -92,6 +92,8 @@ def prove(challenge, device_key, client_public, sign, purpose, scopes=(), expect
         raise EdgeError('登录代次无效')
     if purpose == 'pair' and (expected_kind != 'client' or t['scopes'] != scope_mask(scopes)):
         raise EdgeError('配对权限不匹配')
+    if purpose == 'bootstrap' and (expected_kind != 'owner' or t['scopes'] != 1023 or t['generation'] != 0):
+        raise EdgeError('首次设置权限不匹配')
     return list(sign(transcript))
 
 
@@ -249,10 +251,10 @@ class Session:
             raise EdgeError('配对响应无效')
         return pairing
 
-    def login(self):
+    def login(self, expected_kind='client'):
         self.token = None
         challenge = self.transport.post({'op': 'challenge', 'public_key': list(self.public)})
-        signature = prove(challenge, self.device_key, self.public, self.key.sign, 'login')
+        signature = prove(challenge, self.device_key, self.public, self.key.sign, 'login', expected_kind=expected_kind)
         result = self.transport.post({'op': 'authenticate', 'challenge_id': challenge['id'], 'signature': signature})
         token = (result or {}).get('token')
         if not isinstance(token, str) or not HEX64.match(token):

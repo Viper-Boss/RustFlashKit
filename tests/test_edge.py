@@ -8,6 +8,7 @@ import os
 import secrets
 import ssl
 import threading
+import uuid
 
 import pytest
 from cryptography import x509
@@ -16,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import NameOID
 
-from usbtool import dpapi, edge, edge_store
+from usbtool import dpapi, edge, edge_store, owner_setup
 
 
 def raw(public):
@@ -146,6 +147,66 @@ class FakeTransport:
         return result
 
 
+class FirstOwnerCore(FakeCore):
+    owner = None
+
+    def handle(self, command):
+        op = command['op']
+        if op == 'identity':
+            return {**super().handle(command), 'owner_setup_available': self.owner is None}
+        if op == 'setup_challenge' and self.owner is None:
+            return self.challenge('bootstrap', command['public_key'], 'owner', 1023, 0)
+        if op == 'setup_finish' and self.owner is None:
+            entry = self.verify(command['challenge_id'], command['signature'], 'bootstrap')
+            if entry:
+                self.owner = entry[1]
+                return {'owner_initialized': True}
+        if op == 'challenge' and self.owner == bytes(command['public_key']):
+            return self.challenge('login', command['public_key'], 'owner', 1023, 1)
+        return super().handle(command)
+
+
+def test_usb_first_owner_creates_once_and_uses_existing_wifi_commands():
+    core = FirstOwnerCore()
+    https, usb = FakeTransport(core), FakeTransport(core)
+    https.host = owner_setup.USB_HOST
+    pin = raw(core.key.public_key()).hex()
+    first = owner_setup.open_owner_session(https, pin, '  Admin  ', 'fixture-password',
+                                           create=True, usb=usb)
+    assert [entry['op'] for entry in usb.sent] == ['identity', 'setup_challenge', 'setup_finish']
+    assert all('setup_code' not in entry for entry in usb.sent)
+    assert 'fixture-password' not in json.dumps(usb.sent + https.sent)
+    trial = first.wifi_begin('Test network', 'sample-password', str(uuid.uuid4()))
+    assert first.wifi_action('wifi_status', trial['trial_id'])['state'] == 'ready'
+    assert first.wifi_action('wifi_confirm', trial['trial_id'])['state'] == 'saved'
+    with pytest.raises(edge.CoreRefused, match='已有管理员'):
+        owner_setup.open_owner_session(https, pin, 'another', 'another-password',
+                                       create=True, usb=usb)
+    assert sum(entry['op'] == 'setup_finish' for entry in usb.sent) == 1
+    second = owner_setup.open_owner_session(https, pin, 'admin', 'fixture-password')
+    assert first.public == second.public and first.token != second.token
+
+
+def test_usb_first_owner_rejects_different_device_before_requesting_challenge():
+    https, usb = FakeTransport(FirstOwnerCore()), FakeTransport(FirstOwnerCore())
+    https.host = owner_setup.USB_HOST
+    pin = raw(https.core.key.public_key()).hex()
+    with pytest.raises(edge.PinMismatch):
+        owner_setup.open_owner_session(https, pin, 'admin', 'fixture-password', create=True, usb=usb)
+    assert usb.sent == [{'op': 'identity'}]
+
+
+def test_usb_first_owner_does_not_submit_if_signature_scope_is_wrong():
+    core = FirstOwnerCore()
+    core.tamper = lambda transcript: transcript.update(scopes=1)
+    https, usb = FakeTransport(core), FakeTransport(core)
+    https.host = owner_setup.USB_HOST
+    pin = raw(core.key.public_key()).hex()
+    with pytest.raises(edge.EdgeError, match='首次设置权限'):
+        owner_setup.open_owner_session(https, pin, 'admin', 'fixture-password', create=True, usb=usb)
+    assert all(entry['op'] != 'setup_finish' for entry in usb.sent)
+
+
 @pytest.fixture
 def core():
     return FakeCore()
@@ -242,7 +303,9 @@ def test_challenge_shape_checked(core):
         with pytest.raises(edge.EdgeError):
             edge.prove(bad, core.key.public_key(), s.public, s.key.sign, 'login')
     with pytest.raises(edge.EdgeError, match='用途'):
-        edge.prove(good, core.key.public_key(), s.public, s.key.sign, 'bootstrap')
+        edge.prove(good, core.key.public_key(), s.public, s.key.sign, 'recover')
+    with pytest.raises(edge.EdgeError, match='绑定'):
+        edge.prove(good, core.key.public_key(), s.public, s.key.sign, 'bootstrap', expected_kind='owner')
 
 
 def test_uncertain_begin_is_reported_not_retried(core):
