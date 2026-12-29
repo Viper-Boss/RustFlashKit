@@ -3,7 +3,7 @@
 
 规则（硬编码，计划文件不能放宽）：
 - 只能写计划里点名的一步；目标只能是 PLAN_TARGETS 之一。
-- 基带/NV/校准及其余启动链分区（NEVER_WRITE）永远不能作为目标，重写 GPT 时它们的 128 字节表项必须原样保留。
+- 基带/NV/校准始终不能作为目标。普通计划保持 NEVER_WRITE；固定实验启动方案仅额外允许一个已知 hyp 镜像，必须绑定本机身份和对应阶段。
 - tz、aboot、GPT 这类启动链写入只允许在“不是原设备布局”的设备上进行（原设备布局见 policy.UFI003_LAYOUT）。
 - 每一步都绑定写入前设备 GPT 的摘要；GPT 步骤还绑定写入后的新摘要。
 """
@@ -12,7 +12,7 @@ import json
 import os
 import re
 
-from . import gpt, policy
+from . import bootstrap, gpt, policy
 
 PLAN_TARGETS = frozenset({'tz', 'aboot', 'boot', 'NSHSTATE', 'rootfs', 'gpt'})
 BOOT_CHAIN = frozenset({'tz', 'aboot', 'gpt'})
@@ -51,9 +51,13 @@ def load_plan(path):
     plan = json.loads(raw.decode('utf-8'))
     _require(isinstance(plan, dict) and plan.get('format') == 1 and plan.get('kind') == 'usbtool-write-plan',
              '不是受支持的写入计划（需要 format=1、kind=usbtool-write-plan）')
-    _require(set(plan) <= {'format', 'kind', 'description', 'protected', 'steps'}, '计划含有未知字段')
+    _require(set(plan) <= {'format', 'kind', 'description', 'protected', 'steps'} | bootstrap.FIELDS, '计划含有未知字段')
     _require(isinstance(plan.get('steps'), list) and plan['steps'], '计划没有步骤')
     _require(isinstance(plan.get('protected'), list) and plan['protected'], '计划没有保护区段')
+    try:
+        bootstrap_profile = bootstrap.profile(plan)
+    except bootstrap.BootstrapError as err:
+        raise PlanError(str(err)) from None
     names = set()
     for step in plan['steps']:
         _require(isinstance(step, dict) and set(step) <= {'name', 'target', 'expected_gpt_sha256',
@@ -61,7 +65,8 @@ def load_plan(path):
         _require(isinstance(step.get('name'), str) and STEP_NAME.match(step['name']) and step['name'] not in names,
                  '步骤名无效或重复')
         names.add(step['name'])
-        _require(step.get('target') in PLAN_TARGETS, f'步骤 {step["name"]} 的目标不在允许名单 {sorted(PLAN_TARGETS)} 中')
+        allowed = PLAN_TARGETS | ({'hyp'} if bootstrap_profile else set())
+        _require(step.get('target') in allowed, f'步骤 {step["name"]} 的目标不在允许名单 {sorted(allowed)} 中')
         _require(isinstance(step.get('expected_gpt_sha256'), str) and HEX64.match(step['expected_gpt_sha256']),
                  f'步骤 {step["name"]} 缺少写入前 GPT 摘要')
         segments = step.get('segments')
@@ -124,9 +129,15 @@ def gpt_entries_by_name(primary):
 def validate_step(plan, step, layout, current_primary=None, check_payloads=True):
     """对照设备当前（或备份中的）布局校验一步。返回 {'segments': [...], 'protected': [...], 'new_layout': ...}。"""
     target = step['target']
+    try:
+        bootstrap_profile = bootstrap.validate_step(plan, step, layout, current_primary)
+    except bootstrap.BootstrapError as err:
+        raise PlanError(str(err)) from None
+    _require(target in PLAN_TARGETS or (bootstrap_profile and target=='hyp'), '写入目标不在允许名单中')
+    never_write = NEVER_WRITE - {'hyp'} if bootstrap_profile and target=='hyp' else NEVER_WRITE
     _require(layout['gpt_sha256'] == step['expected_gpt_sha256'],
              f'设备当前 GPT 摘要与步骤 {step["name"]} 绑定的不一致，停止（可能是别的设备或上一步状态不对）')
-    if target in BOOT_CHAIN:
+    if target in BOOT_CHAIN or target == 'hyp':
         _require(not is_original_device_layout(layout), '这台设备是原设备的分区布局，启动链（tz/aboot/GPT）写入一律拒绝')
     by_name = {}
     for p in layout['partitions']:
@@ -143,8 +154,11 @@ def validate_step(plan, step, layout, current_primary=None, check_payloads=True)
     _require(not missing, f'计划的保护区段缺少：{", ".join(missing)}')
     listed = {(row['first_sector'], row['sectors']) for row in protected}
     for p in layout['partitions']:
-        if p['name'].lower() in NEVER_WRITE and (p['first_sector'], p['sectors']) not in listed:
+        if p['name'].lower() in never_write and (p['first_sector'], p['sectors']) not in listed:
             protected.append({'name': p['name'], 'first_sector': p['first_sector'], 'sectors': p['sectors'], 'implicit': True})
+    if bootstrap_profile and target=='hyp':
+        part=next(p for p in layout['partitions'] if p['name']=='tz')
+        protected.append({'name':'active-tz','first_sector':part['first_sector'],'sectors':part['sectors'],'implicit':True})
 
     segments = step['segments']
     if target == 'gpt':
@@ -154,7 +168,7 @@ def validate_step(plan, step, layout, current_primary=None, check_payloads=True)
         _require(isinstance(step.get('expected_gpt_after_sha256'), str) and HEX64.match(step['expected_gpt_after_sha256']),
                  'GPT 步骤必须给出写入后的新 GPT 摘要')
     else:
-        _require(target.lower() not in NEVER_WRITE, f'{target} 永远禁写')
+        _require(target.lower() not in never_write, f'{target} 在普通写入计划中禁写')
         _require(len(by_name.get(target, [])) == 1, f'当前分区表中 {target} 出现 {len(by_name.get(target, []))} 次，需要恰好 1 次')
         part = by_name[target][0]
         _require(len(segments) == 1 and segments[0]['first_sector'] == part['first_sector']
@@ -187,6 +201,12 @@ def validate_step(plan, step, layout, current_primary=None, check_payloads=True)
         except gpt.GptError as err:
             raise PlanError(f'新 GPT 无效：{err}') from None
         _require(new_layout['gpt_sha256'] == step['expected_gpt_after_sha256'], '新 GPT 的摘要与计划给出的写入后摘要不一致')
+        if bootstrap_profile:
+            try:
+                bootstrap.validate_step(plan,step,layout,current_primary,new_layout)
+                bootstrap.validate_gpt_rows(plan,current_primary,primary)
+            except bootstrap.BootstrapError as err:
+                raise PlanError(str(err)) from None
         if current_primary is not None:
             old_rows, new_rows = gpt_entries_by_name(current_primary), gpt_entries_by_name(primary)
             for name, row in old_rows.items():

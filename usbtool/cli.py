@@ -7,13 +7,13 @@ import sys
 import threading
 import time
 
-from . import backup, board_id, detect, dryrun, edl_link, emmc_life, flashpack, oneclick, paths, worker
+from . import backup, board_id, detect, dryrun, edl_link, emmc_life, flashpack, fleet, health, oneclick, paths, worker
 
 
 PROBE_TIMEOUT = 300  # 秒；与界面一致。工作进程自身另有看门狗
 
 
-def _run_job(job, timeout=None):
+def _run_job(job, timeout=None, *, flash_result=None):
     proc = worker.start(job)
     code = 1
     timer = None
@@ -25,13 +25,14 @@ def _run_job(job, timeout=None):
         timer.daemon = True
         timer.start()
     try:
-        return _pump(proc, code)
+        return _pump(proc, code, flash_result)
     finally:
         if timer:
             timer.cancel()
 
 
-def _pump(proc, code):
+def _pump(proc, code, flash_result=None):
+    failed = False
     for line in proc.stdout:
         event = worker.parse_line(line)
         kind = event.get('type')
@@ -42,6 +43,14 @@ def _pump(proc, code):
         elif kind == 'device':
             print('设备：' + json.dumps(event['device'], ensure_ascii=False))
         elif kind == 'result':
+            if flash_result is not None:
+                result = event.get('result')
+                if (event.get('action') != 'flash' or flash_result or not isinstance(result, dict)
+                        or not {'phase', 'written', 'skipped'} <= result.keys()):
+                    failed = True
+                    print('错误：刷机阶段返回重复或无效的结果，已停止', file=sys.stderr)
+                    continue
+                flash_result.update(result)
             code = 0
             if event['action'] == 'probe':
                 print('棒子型号：' + board_id.describe(event['board']))
@@ -52,6 +61,11 @@ def _pump(proc, code):
             elif event['action'] == 'flash':
                 result = event['result']
                 print(f'\n阶段 {result["phase"]} 完成：写入 {result["written"]}，跳过 {result["skipped"]}')
+            elif event['action'] == 'health':
+                report = event['report']
+                print('\n' + health.format_report(report))
+                print(f'报告：{event["folder"]}')
+                code = 0 if report['status'] == 'read_stable' else 1
             elif event['action'] == 'storage':
                 print(emmc_life.format_report(event['report']))
                 code = 0 if event['report']['available'] else 1
@@ -61,45 +75,132 @@ def _pump(proc, code):
             else:
                 print(f'\n备份完成：{event["folder"]}')
         elif kind == 'error':
+            failed = True
             print('\n错误：' + event['message'], file=sys.stderr)
     proc.wait()
-    return code if proc.returncode == 0 else 1
+    return code if proc.returncode == 0 and not failed else 1
 
 
-def _wait_for_usb_device(fresh):
-    """等棒子进入 9008（WinUSB）。fresh=True 时要先看到它被拔掉。"""
-    while True:
-        devices, _ = detect.detect()
+def _wait_for_usb_device(fresh, timeout=300):
+    """只枚举，返回本次唯一 WinUSB 端口。换阶段必须先看到设备拔掉。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        devices, notes = detect.detect()
+        errors = [note for note in notes if '枚举失败' in note]
+        if errors:
+            raise ValueError('设备枚举异常：' + '；'.join(errors))
+        if len(devices) > 1:
+            raise ValueError('检测到多个 9008 设备，请每次只接一个棒子')
         if fresh:
             fresh = bool(devices)
-        elif len(devices) == 1 and devices[0]['mode'] == 'usb':
-            return
-        elif devices and devices[0]['mode'] != 'usb':
-            print('棒子的驱动不是 WinUSB，请在设备管理器换成 QHSUSB__BULK')
-        time.sleep(1)
+        elif devices:
+            if devices[0]['mode'] != 'usb':
+                raise ValueError('刷机需要 WinUSB，请核对 9008 驱动，并确保 VMware 将该设备留在主机')
+            port = devices[0].get('port')
+            if not isinstance(port, str) or not port.strip():
+                raise ValueError('无法确认 9008 端口，请重新检测')
+            return port
+        time.sleep(0.2)
+    raise ValueError(f'等待 9008 设备超过 {timeout} 秒，本阶段未启动')
+
+
+def _wait_for_health_device(timeout=300):
+    """预先启动后等一次人工拔插，避免先插设备再启动 exe 错过 Hello。仅枚举，不尝试连接。"""
+    devices, _ = detect.detect()
+    fresh = bool(devices)
+    print('体检已就绪：请拔掉当前棒子，再按住按键插入 9008（只接一根）。' if fresh else
+          '体检已就绪：请按住按键插入一个棒子进入 9008。', flush=True)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        devices, notes = detect.detect()
+        if fresh:
+            fresh = bool(devices)
+        elif len(devices) == 1:
+            return devices[0]
+        elif len(devices) > 1:
+            raise ValueError('检测到多个 9008 设备，请每次只接一个棒子')
+        errors = [note for note in notes if '枚举失败' in note]
+        if errors:
+            raise ValueError('设备枚举异常：' + '；'.join(errors))
+        time.sleep(0.2)
+    raise ValueError(f'等待插入超过 {timeout} 秒；未连接、未写入设备')
 
 
 def _flash(args):
     try:
         folder = flashpack.import_pack(args.pack)
-    except flashpack.PackError as err:
+        manifest_sha = flashpack.manifest_digest(folder)
+        manifest = flashpack.check_imported(folder, expected_digest=manifest_sha)
+        if not manifest:
+            raise ValueError('已导入的刷机包复核失败，请重新导入')
+        embedded = manifest.get('loader')
+        loader = folder / embedded['file'] if embedded else (args.loader or edl_link.default_loader())
+        if not loader:
+            raise ValueError('刷机包没带加载器，请用 --loader 提供')
+        loader = os.path.abspath(loader)
+        loader_sha = edl_link.loader_digest(loader)
+        if embedded and embedded['sha256'] != loader_sha:
+            raise ValueError('加载器与签名清单不符，已停止')
+        print(f'刷机包：{manifest["name"]} 版本 {manifest["version"]}')
+        binding = {'expected_manifest_sha256': manifest_sha, 'loader_sha256': loader_sha}
+        retry = args.retry
+        for phase, chunk in oneclick.PHASES:
+            print('请拔掉同一根棒子，等 5 秒，按住按键插回电脑，3 秒后松开（等待上限 5 分钟）…', flush=True)
+            port = _wait_for_usb_device(fresh=phase == 'images')
+            if flashpack.manifest_digest(folder) != manifest_sha or edl_link.loader_digest(loader) != loader_sha:
+                raise ValueError('等待期间刷机包清单或加载器发生变化，已停止')
+            job = {'action': 'flash', 'mode': 'usb', 'port': port, 'pack_dir': str(folder), 'phase': phase,
+                   'chunk': chunk, 'confirmed': True, 'retry': retry, 'reset_after': False, 'loader': loader,
+                   'allow_unknown_loader': bool(embedded), **binding}
+            result = {}
+            if _run_job(job, flash_result=result) != 0:
+                return 1
+            if (result.get('phase') != phase or result.get('done') is not (phase == 'images')
+                    or result.get('manifest_sha256') != manifest_sha):
+                raise ValueError('工作进程返回的阶段或刷机包不匹配，请检查报告')
+            if phase == 'prepare':
+                fingerprint, preparation = result.get('device_fingerprint'), result.get('preparation_sha256')
+                if not all(isinstance(s, str) and flashpack.HEX64.fullmatch(s) for s in (fingerprint, preparation)):
+                    raise ValueError('缺少有效的设备指纹或准备阶段摘要，不能启动镜像写入')
+                binding.update(expected_fingerprint=fingerprint, expected_preparation_sha256=preparation)
+                retry = retry and result.get('retry_used') is False
+            elif result.get('device_fingerprint') != binding['expected_fingerprint']:
+                raise ValueError('写入结果的设备身份与准备阶段不一致，请核对报告')
+    except (ValueError, OSError) as err:
         print(f'错误：{err}', file=sys.stderr)
         return 1
-    manifest = flashpack.check_imported(folder)
-    loader = folder / manifest['loader']['file'] if manifest.get('loader') else (args.loader or edl_link.default_loader())
-    if not loader:
-        print('错误：刷机包没带加载器，请用 --loader 提供', file=sys.stderr)
+    print('写入核对通过，已请求重启。正常开机和 USB 网卡连接仍待核实。')
+    return 0
+
+
+def _health_summary(args):
+    """汇总命令的退出码表示能否生成报告，检测结论在每个编号的结果中。"""
+    try:
+        summary = fleet.summarize(labels=args.label)
+        counts = '，'.join(f'{fleet.STATUS_TEXT[k]} {n}' for k, n in summary['counts'].items())
+        print(f'{len(summary["rows"])} 个编号，共 {summary["reports"]} 份记录。按编号最近结果统计：{counts}')
+        for row in summary['rows']:
+            print(f'{row["label"]}  {row["family"] or "型号待核对"}  {fleet.STATUS_TEXT[row["status"]]}'
+                  f'  差异块 {row["mismatch_count"]}（重复 {row["repeated_count"]}）'
+                  f'  {row["attempts"]} 次  {row["created"]}')
+            if row['status'] == 'incomplete' and row['last_complete']:
+                last = row['last_complete']
+                print(f'  上次完整检测：{last["created"]} {fleet.STATUS_TEXT[last["status"]]}')
+            for warning in row['warnings']:
+                print('  提示：' + warning)
+        if summary['missing']:
+            print('没有有效报告的编号：' + '、'.join(summary['missing']))
+        if summary['skipped']:
+            print(f'提示：已跳过 {summary["skipped"]} 份无法解析或核对的报告。')
+        print('编号数不等于实物数。仅检测用户区读取一致性，差异块不代表坏扇区。')
+        if args.csv:
+            print(f'汇总已导出：{fleet.export_csv(summary, args.csv)}')
+    except FileExistsError:
+        print('错误：CSV 文件已存在，请选择新文件名', file=sys.stderr)
         return 1
-    print(f'刷机包：{manifest["name"]} 版本 {manifest["version"]}')
-    for index, (phase, chunk) in enumerate(oneclick.PHASES):
-        print('请拔掉棒子，等 5 秒，按住按键插回电脑，继续按住 3 秒再松开…')
-        _wait_for_usb_device(fresh=index > 0)
-        job = {'action': 'flash', 'mode': 'usb', 'port': '', 'pack_dir': str(folder), 'phase': phase, 'chunk': chunk,
-               'confirmed': True, 'retry': args.retry, 'reset_after': False, 'loader': os.path.abspath(str(loader)),
-               'allow_unknown_loader': bool(manifest.get('loader'))}
-        if _run_job(job) != 0:
-            return 1
-    print('刷机完成，棒子正在重启。')
+    except (OSError, ValueError) as err:
+        print(f'错误：{err}', file=sys.stderr)
+        return 1
     return 0
 
 
@@ -138,14 +239,22 @@ def main(argv):
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('detect', help='列出 9008 设备')
     sub.add_parser('selfcheck', help='运行环境自检（不访问设备）')
-    for name in ('probe', 'backup', 'write'):
+    sub.add_parser('health-list', help='列出逐机体检报告（同一编号显示最新一份，不访问设备）')
+    summary = sub.add_parser('health-summary', help='离线汇总各编号的最近体检结果与复测差异')
+    summary.add_argument('--label', action='append', help='实物编号，可重复，默认汇总全部')
+    summary.add_argument('--csv', metavar='输出文件', help='导出 UTF-8 BOM 表格，拒绝覆盖已有文件')
+    for name in ('probe', 'backup', 'write', 'health'):
         p = sub.add_parser(name, help='按计划写入一步（只支持 USB 方式；需要 --confirm 步骤摘要）' if name == 'write' else None)
         p.add_argument('--loader', help='默认用 exe 内置的加载器')
         p.add_argument('--allow-unknown-loader', action='store_true')
         p.add_argument('--mode', choices=('serial', 'usb'))
         p.add_argument('--port', default='')
-        if name != 'write':
+        if name not in ('write', 'health'):
             p.add_argument('--reset-after', action='store_true', help='完成后请求设备正常重启一次')
+        if name == 'health':
+            p.add_argument('--label', required=True, help='实物贴纸编号，例如 A1、B1（必填，防混淆）')
+            p.add_argument('--batch', default='', help='批次名称，例如 UFI003、UFI001')
+            p.add_argument('--wait', action='store_true', help='先准备好程序，再等待人工拔插进入 9008（最多 5 分钟）')
         if name == 'backup':
             p.add_argument('--partition', action='append', required=True, help=f'分区名，可重复；{backup.FULL_DISK} 表示全盘')
             p.add_argument('--no-reread', action='store_true')
@@ -174,8 +283,11 @@ def main(argv):
     for image in flashpack.IMAGES:
         c.add_argument(f'--{image.lower()}', required=True, metavar='镜像文件')
     c.add_argument('--with-loader', help='把加载器打进包里（这样的包只能自用，不能公开分发）')
+    c.add_argument('--universal', action='store_true', help='生成 UFI003/UFI001C 共用的 v2 包，使用实盘容量与本机首启适配')
     im = sub.add_parser('pack-import', help='校验并导入刷机包')
     im.add_argument('pack')
+    pv = sub.add_parser('pack-verify', help='离线核对签名和全部载荷，不导入、不解包')
+    pv.add_argument('pack')
     fl = sub.add_parser('flash', help='一键刷机（只支持 USB 方式）')
     fl.add_argument('--pack', required=True, help='.rshpack 文件')
     fl.add_argument('--loader', help='刷机包没带加载器时必须提供')
@@ -194,6 +306,14 @@ def main(argv):
 
     if args.command == 'selfcheck':
         return selfcheck()
+    if args.command == 'health-summary':
+        return _health_summary(args)
+    if args.command == 'health-list':
+        reports = health.latest_reports()
+        print(f'已有 {len(reports)} 个编号的体检记录（不是硬件合格证）：')
+        for report in reports:
+            print(health.format_report(report) + f'\n报告：{report["report_path"]}\n')
+        return 0
     if args.command == 'detect':
         devices, notes = detect.detect()
         for dev in devices:
@@ -209,11 +329,26 @@ def main(argv):
     if args.command == 'pack-create':
         images = {image: getattr(args, image.lower()) for image in flashpack.IMAGES}
         try:
-            flashpack.create_pack(args.output, args.name, args.version, images, args.key, args.with_loader)
+            flashpack.create_pack(args.output, args.name, args.version, images, args.key, args.with_loader,
+                                  universal=args.universal)
         except (flashpack.PackError, OSError) as err:
             print(f'错误：{err}', file=sys.stderr)
             return 1
         print(f'已生成：{args.output}')
+        return 0
+    if args.command == 'pack-verify':
+        try:
+            manifest = flashpack.verify_pack(args.pack)
+        except (flashpack.PackError, OSError) as err:
+            print(f'错误：{err}', file=sys.stderr)
+            return 1
+        print(f'签名与全部载荷校验通过：{manifest["name"]} {manifest["version"]}')
+        print('适用固件型号：' + '、'.join(flashpack.supported_families(manifest)))
+        for name in flashpack.IMAGES:
+            item = manifest['images'][name]
+            print(f'{name}  {item["file"]}  {item["bytes"]} 字节')
+        if manifest.get('loader'):
+            print(f'加载器  {manifest["loader"]["file"]}  {manifest["loader"]["bytes"]} 字节')
         return 0
     if args.command == 'pack-import':
         try:
@@ -249,8 +384,21 @@ def main(argv):
             else:
                 print(f'[拒绝] {r["step"]}：' + '；'.join(r['errors']))
         return 0 if reports and all(r['passed'] for r in reports) else 1
-    if args.command in ('probe', 'backup', 'write', 'emmc-life'):
+    if args.command in ('probe', 'backup', 'write', 'emmc-life', 'health'):
+        if args.command == 'health':
+            try:
+                health.validate_label(args.label)
+            except ValueError as err:
+                print(f'错误：{err}', file=sys.stderr)
+                return 1
         mode, port = args.mode, args.port
+        if args.command == 'health' and args.wait:
+            try:
+                device = _wait_for_health_device()
+            except ValueError as err:
+                print(f'错误：{err}', file=sys.stderr)
+                return 1
+            mode, port = device['mode'], device['port']
         if mode is None:
             devices, _ = detect.detect()
             if len(devices) != 1:
@@ -268,6 +416,8 @@ def main(argv):
                        backup_base=str(paths.backups_dir()))
         if args.command == 'write':
             job.update(plan=os.path.abspath(args.plan), step=args.step, confirm=args.confirm)
+        if args.command == 'health':
+            job.update(label=args.label, batch=args.batch)
         return _run_job(job, PROBE_TIMEOUT if args.command in ('probe', 'emmc-life') else None)
     if args.command == 'verify':
         manifest, errors = backup.verify_backup(args.folder)

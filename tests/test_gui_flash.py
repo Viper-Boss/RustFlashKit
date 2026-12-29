@@ -94,3 +94,53 @@ def test_error_stops_and_exit_after_error_does_nothing(tab, monkeypatch):
     tab.on_error('预检未通过')
     tab.on_exit()
     assert tab.phase_index is None and len(tab.jobs) == 1 and '预检未通过' in tab.steps.get('1.0', 'end')
+
+
+def test_wait_locks_import_and_stop_releases_controls(tab, monkeypatch):
+    devices(monkeypatch, [])
+    tab.begin_phase(0, first=True)
+    assert tab.import_button.instate(['disabled'])
+    assert tab.start_button.instate(['disabled'])
+    tab.stop_waiting()
+    assert not tab.import_button.instate(['disabled'])
+    devices(monkeypatch, USB)
+    tab.poll()
+    assert not tab.jobs
+
+
+def test_job_keeps_package_and_preparation_after_replug(tab, monkeypatch):
+    devices(monkeypatch, USB)
+    tab.manifest_sha, tab.loader_sha, tab.bound_loader = 'c'*64, 'd'*64, 'confirmed.mbn'
+    tab.retry = True
+    tab.begin_phase(0, first=True)
+    tab.app.loader.set('changed.mbn')
+    tab.on_result({'result': dict(phase='prepare', manifest_sha256='c'*64,
+                                  written=[], skipped=['gpt'], done=False, retry_used=True,
+                                  device_fingerprint='a'*64, preparation_sha256='b'*64)})
+    tab.on_exit()
+    devices(monkeypatch, [])
+    tab.poll()
+    devices(monkeypatch, USB)
+    tab.poll()
+    job = tab.jobs[1]
+    assert job['loader'] == 'confirmed.mbn' and job['loader_sha256'] == 'd'*64
+    assert job['expected_preparation_sha256'] == 'b'*64 and job['expected_fingerprint'] == 'a'*64
+    assert job['expected_manifest_sha256'] == 'c'*64 and job['port'] == '1-4'
+    assert not job['retry']
+
+
+def test_flash_refuses_misbound_worker_response(tab, monkeypatch):
+    devices(monkeypatch, USB)
+    tab.manifest_sha = 'c'*64
+    tab.begin_phase(0, first=True)
+    tab.on_result({'result': dict(phase='prepare', manifest_sha256='b'*64, done=False)})
+    tab.on_exit()
+    assert tab.phase_index is None and len(tab.jobs) == 1
+
+
+def test_enumeration_error_does_not_count_as_replug(tab, monkeypatch):
+    monkeypatch.setattr(gui_flash.detect, 'detect', lambda: ([], ['libusb 枚举失败']))
+    tab.begin_phase(1)
+    devices(monkeypatch, USB)
+    tab.poll()
+    assert tab.phase_index is None and not tab.jobs

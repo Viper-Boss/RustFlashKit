@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """通过 bkerler/edl（GPLv3，固定提交 1cda1a6）连接 9008 设备。只在工作子进程里使用。"""
 import hashlib
+import os
 import sys
 import time
 
@@ -12,6 +13,13 @@ EDL_REVISION = '1cda1a616748d608667b2d13b73a28d3197ceb45'
 
 class LinkError(RuntimeError):
     pass
+
+
+def require_single_usb(port):
+    """edl 不按界面里的 bus-address 选设备；多个 USB 设备时拒绝打开任意一个。"""
+    candidates = detect.usb_candidates()
+    if len(candidates) != 1 or (port and candidates[0]['port'] != port):
+        raise LinkError('USB 连接需要只接一个 9008 棒子，且端口与选择一致；请拔掉其他棒子并重新检测')
 
 
 # edl 把 cdc.timeout 设成 1500（USB 后端按毫秒），pyserial 却按秒理解，串口模式一次读可能卡 25 分钟。
@@ -26,6 +34,7 @@ MISSED_HELLO = ('EDL 连接失败（没有收到可识别的 Sahara Hello）。�
 # 随即判定为 error。这里在缓冲区为空时最多等这么久，再交给原实现。
 DATA_WAIT = 3.0
 POLL = 0.02
+USB_READ_BYTES = 64 * 1024  # 主机一次可接收多个 USB 包，不改变设备的 Firehose 配置
 
 
 def capped(timeout):
@@ -56,6 +65,39 @@ def cap_serial_reads():
     usbread._usbtool_capped = True
     serial_class.usbread = usbread
     serial_class.read = read
+
+
+def connect_preserving_rx(connect, win32, *args, **kwargs):
+    """pyserial Windows open() 直接 PurgeComm，不经过 edl 替换的 _reset_input_buffer。
+
+    只在打开端口的同步区间保留 RX，防止清掉设备只发送一次的 Sahara Hello；TX 清理照常。
+    """
+    original = win32.PurgeComm
+
+    def purge(handle, flags):
+        return original(handle, flags & ~(win32.PURGE_RXCLEAR | win32.PURGE_RXABORT))
+
+    win32.PurgeComm = purge
+    try:
+        return connect(*args, **kwargs)
+    finally:
+        win32.PurgeComm = original
+
+
+def preserve_serial_hello():
+    if os.name != 'nt':
+        return
+    from serial.serialwin32 import win32
+    from edlclient.Library.Connection.seriallib import serial_class
+    if getattr(serial_class.connect, '_usbtool_preserve_rx', False):
+        return
+    original = serial_class.connect
+
+    def connect(self, *args, **kwargs):
+        return connect_preserving_rx(original, win32, self, *args, **kwargs)
+
+    connect._usbtool_preserve_rx = True
+    serial_class.connect = connect
 
 
 def use_usb_backend(backend):
@@ -103,6 +145,8 @@ class EdlLink:
         edl 自身的写入方法仍全部禁用；实际写入只走 firehose_write。"""
         if write_payload is not None and mode != 'usb':
             raise LinkError('写入只支持 USB（WinUSB）方式')
+        if mode == 'usb':
+            require_single_usb(port)
         self.policy = guard.ReadOnlyPolicy(write_payload)
         self.write_payload = write_payload
         self.log = log
@@ -116,6 +160,7 @@ class EdlLink:
             sys.argv = old_argv
         guard.install(firehose, self.policy)
         cap_serial_reads()
+        preserve_serial_hello()
         args = dict(edl_module.args)
         args.update({'--loader': str(loader), '--memory': 'emmc', '--skipwrite': write_payload is None,
                      '--maxpayload': str(write_payload or 32768), '--sectorsize': '512', '--vid': '0x05c6',
@@ -133,8 +178,7 @@ class EdlLink:
         self.client = edl_module.main(args)
         SERIAL_READ_CAP[0] = CONNECT_READ_CAP
         log(f'打开 {port if mode == "serial" else "USB"}，等待 Sahara Hello 并上传加载器…')
-        if self.client.run() != 0 or self.client.fh is None:
-            raise LinkError(MISSED_HELLO)
+        self._start_client()
         SERIAL_READ_CAP[0] = DATA_READ_CAP
         log('Firehose 已就绪')
         fh = self.client.fh.firehose
@@ -146,6 +190,27 @@ class EdlLink:
                                 f'块大小 {fh.cfg.MaxPayloadSizeToTargetInBytes}，预期 {write_payload}），未写入')
             log(f'写入会话：连接时已配置 SkipWrite=0、块大小 {write_payload}')
         self.fh = fh
+
+    def _start_client(self):
+        try:
+            if self.client.run() != 0 or self.client.fh is None:
+                raise LinkError(MISSED_HELLO)
+        except Exception as err:
+            try:
+                device = self.device_info()
+            except Exception:
+                device = {}
+            try:
+                self.close()
+            except Exception:
+                pass  # 不让断开后的关闭错误掩盖最初的连接故障
+            if isinstance(err, LinkError):
+                err.device = device
+                raise
+            failure = LinkError('Sahara/Firehose 连接未完成，尚未开始计划中的读写操作。'
+                                '请核对设备是否断开、USB 是否留在主机、驱动及供电；没有自动重试。')
+            failure.device = device
+            raise failure from err
 
     def device_info(self):
         sahara = self.client.sahara
@@ -181,7 +246,14 @@ class EdlLink:
         self.policy.disk_sectors = sectors
 
     def read(self, start, count):
-        rsp = self.fh.cmd_read_buffer(0, start, count, display=False)
+        cdc = self.client.cdc
+        previous = cdc.maxsize
+        if not getattr(cdc, 'is_serial', True):
+            cdc.maxsize = max(previous, USB_READ_BYTES)
+        try:
+            rsp = self.fh.cmd_read_buffer(0, start, count, display=False)
+        finally:
+            cdc.maxsize = previous
         data = getattr(rsp, 'data', None)
         if getattr(rsp, 'resp', False) is not True or data is None or len(data) != count * 512:
             raise LinkError(f'读取扇区 {start}+{count} 失败')

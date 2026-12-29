@@ -13,8 +13,9 @@ import hashlib
 import json
 import os
 import pathlib
+from contextlib import ExitStack
 
-from . import backup, gpt, paths, writeplan
+from . import backup, bootstrap, gpt, paths, writeplan
 from .firehose_write import WriteFailed, WriteSession
 
 READBACK_PASSES = 3
@@ -118,12 +119,49 @@ def new_output_dir(step_name):
 
 def write_report(folder, report):
     tmp = folder / 'report.json.partial'
-    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-    os.replace(tmp, folder / 'report.json')
+    with open(tmp, 'w', encoding='utf-8') as stream:
+        json.dump(report, stream, ensure_ascii=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    paths.replace_local_report(tmp, folder / 'report.json')
+
+
+def _claim_attempt(marker, report, folder, retry):
+    """重试也保留旧标记，直至前置核对全部通过并能原子地发布新标记。"""
+    replacing = retry and marker.exists()
+    output = marker.with_suffix('.json.partial') if replacing else marker
+    try:
+        with open(output, 'w' if replacing else 'x', encoding='utf-8') as stream:
+            json.dump({'step': report['step'], 'output': str(folder), 'created': report['created']}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        report['status'] = 'refused_attempt_used'
+        raise WriteRefused(f'这一步已经尝试过（{marker}）。不会自动重试；检查上次结果后，如确需再试，'
+                           '由人删除该标记并重新批准。') from None
+    if replacing:
+        paths.replace_local_report(output, marker)
+        report['explicit_retry'] = True
+    report['attempt_marker'] = str(marker)
+
+
+def _open_payloads(stack, segments):
+    """长时间读取前像后再次校验所有载荷，复用已核对的句柄，避免按文件名再次打开。"""
+    streams = []
+    for seg in segments:
+        stream = stack.enter_context(open(seg['path'], 'rb'))
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(4 << 20), b''):
+            digest.update(block)
+        if stream.tell() != seg['sectors'] * gpt.SECTOR or digest.hexdigest() != seg['sha256']:
+            raise WriteRefused('写前复核发现载荷已改变，本步骤未发送写入命令')
+        stream.seek(0)
+        streams.append(stream)
+    return streams
 
 
 def run_step(plan, step_name, confirm, reader, ep_out, ep_in, log=print, progress=None, on_disk_sectors=None,
-             tool_version='', preconfigured_payload=None):
+             tool_version='', preconfigured_payload=None, device=None, *, expected_protected=None, retry=False):
     step = writeplan.find_step(plan, step_name)
     digest = writeplan.step_digest(plan, step)
     if not (isinstance(confirm, str) and len(confirm) >= 16 and digest.startswith(confirm.lower())):
@@ -134,13 +172,33 @@ def run_step(plan, step_name, confirm, reader, ep_out, ep_in, log=print, progres
               'target': step['target'], 'status': 'preflight', 'passed': False, 'reset_sent': False}
     write_report(folder, report)
     log(f'输出目录：{folder}')
+    try:
+        return _execute(plan, step, folder, report, reader, ep_out, ep_in, log, progress, on_disk_sectors,
+                        preconfigured_payload, device, expected_protected, retry)
+    except Exception as err:
+        # 看门狗强制终止时会留下 writing / verifying；能捕获的异常必须留下更精确的阶段。
+        phase = report['status']
+        status = {'preflight': 'preflight_failed', 'preflight_done': 'preflight_failed',
+                  'writing': 'write_failed', 'verifying': 'verification_failed'}.get(phase, phase)
+        report.update(status=status, error=str(err), failed_phase=getattr(err, 'phase', phase))
+        try:
+            write_report(folder, report)
+        except OSError:
+            pass  # 磁盘异常时保留上一次原子落盘的阶段，原始故障仍抛给调用者。
+        raise
 
+
+def _execute(plan, step, folder, report, reader, ep_out, ep_in, log, progress, on_disk_sectors,
+             preconfigured_payload, device, expected_protected, retry):
     # 1. 当前 GPT 与计划绑定核对
     layout, primary, backup_gpt = backup.read_layout(reader, on_disk_sectors)
     (folder / 'gpt-before-primary.bin').write_bytes(primary)
     (folder / 'gpt-before-backup.bin').write_bytes(backup_gpt)
     report['gpt_before_sha256'] = layout['gpt_sha256']
     checked = writeplan.validate_step(plan, step, layout, primary)
+    bootstrap_checks = bootstrap.verify_live(plan, step, reader, layout, device, progress)
+    if bootstrap_checks is not None:
+        report['bootstrap_checks'] = bootstrap_checks
     segments = checked['segments']
     protected = checked['protected']
     log(f'计划核对通过：{len(segments)} 段，{len(protected)} 个保护区段')
@@ -154,6 +212,10 @@ def run_step(plan, step_name, confirm, reader, ep_out, ep_in, log=print, progres
     report['protected_before'] = [{'name': r['name'], 'first_sector': r['first_sector'], 'sectors': r['sectors'],
                                    'sha256_read1': a[0], 'sha256_read2': b[0], 'stable': a[0] == b[0]}
                                   for r, (a, b) in zip(protected, pre)]
+    if expected_protected is not None:
+        for row in report['protected_before']:
+            if not row['stable'] or row['sha256_read1'] != expected_protected.get(row['name']):
+                raise WriteRefused(f'保护区 {row["name"]} 读取不稳或与准备阶段不一致，本步骤未写入')
 
     # 3. 目标区前像（回退用证据）
     report['preimage'] = []
@@ -161,55 +223,47 @@ def run_step(plan, step_name, confirm, reader, ep_out, ep_in, log=print, progres
         path = folder / f'preimage-{i}-{seg["first_sector"]}.bin'
         with open(path, 'xb') as sink:
             sha = backup.hash_range(reader, seg['first_sector'], seg['sectors'], sink, progress, f'前像 {seg["first_sector"]}')
+            sink.flush()
+            os.fsync(sink.fileno())
+        if path.stat().st_size != seg['sectors'] * gpt.SECTOR or backup.file_sha256(path) != sha:
+            raise WriteRefused('本机前像文件复核不通过，本步骤未写入')
         report['preimage'].append({'file': path.name, 'first_sector': seg['first_sector'], 'sectors': seg['sectors'],
                                    'sha256': sha})
     report['status'] = 'preflight_done'
     write_report(folder, report)
 
-    # 4. 消耗尝试：同一步不能被自动再次执行
-    marker = attempts_dir() / f'{digest}.json'
-    try:
-        with open(marker, 'x', encoding='utf-8') as stream:
-            json.dump({'step': step_name, 'output': str(folder), 'created': report['created']}, stream)
-    except FileExistsError:
-        report['status'] = 'refused_attempt_used'
+    # 4. 校验同一批已打开的载荷，再原子消耗一次尝试。普通计划仍拒绝重复执行。
+    with ExitStack() as stack:
+        payloads = _open_payloads(stack, segments)
+        session = WriteSession(ep_out, ep_in, segments, log=log, progress=progress,
+                               preconfigured_payload=preconfigured_payload)
+        marker = attempts_dir() / f'{report["step_digest"]}.json'
+        _claim_attempt(marker, report, folder, retry is True and expected_protected is not None)
+        # 5. 写入
+        report['status'] = 'writing'
+        report['transcript'] = session.transcript
         write_report(folder, report)
-        raise WriteRefused(f'这一步已经尝试过（{marker}）。不会自动重试；检查上次结果后，如确需再试，'
-                           '由人删除该标记并重新批准。') from None
-    report['attempt_marker'] = str(marker)
-
-    # 5. 写入
-    report['status'] = 'writing'
-    write_report(folder, report)
-    session = WriteSession(ep_out, ep_in, segments, log=log, progress=progress,
-                           preconfigured_payload=preconfigured_payload)
-    try:
         if preconfigured_payload is None:
             session.configure()
-        for seg in segments:
+        for seg, stream in zip(segments, payloads):
             log(f'写入扇区 {seg["first_sector"]} 起 {seg["sectors"]} 个')
-            with open(seg['path'], 'rb') as stream:
-                session.program_next(stream)
-    except WriteFailed as err:
-        report.update(status='write_failed', failed_phase=err.phase, error=str(err), transcript=session.transcript)
-        write_report(folder, report)
-        raise
-    report['transcript'] = session.transcript
+            session.program_next(stream)
 
     # 6. 目标区回读三次
     report['status'] = 'verifying'
     write_report(folder, report)
-    readback = [readback_against_payload(reader, seg, folder, progress, folder / pre['file'])
-                for seg, pre in zip(segments, report['preimage'])]
-    report['readback'] = readback
+    readback = report['readback'] = []
+    for seg, image in zip(segments, report['preimage']):
+        readback.append(readback_against_payload(reader, seg, folder, progress, folder / image['file']))
+        write_report(folder, report)
 
     # 7. 保护区写后核对
-    results = []
+    results = report['protected_after'] = []
     for row, ((_s1, d1), (_s2, d2)) in zip(protected, pre):
         _sha, after = sector_digests(reader, row['first_sector'], row['sectors'], progress, f'保护区 {row["name"]} 写后读')
         changed = [row['first_sector'] + i for i, (a, b, c) in enumerate(zip(d1, d2, after)) if a == b and c != a]
         results.append({'name': row['name'], **compare_protected(d1, d2, after), 'changed_list': changed[:200]})
-    report['protected_after'] = results
+    write_report(folder, report)
 
     # 8. GPT 核对
     new_layout, _p, _b = backup.read_layout(reader)

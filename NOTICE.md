@@ -14,6 +14,7 @@
 | colorama | 0.4.6 | BSD-3-Clause | edl 依赖 | https://github.com/tartley/colorama |
 | cryptography | 46.0.3 | Apache-2.0 或 BSD-3-Clause | Ed25519 配对/登录签名、证书解析 | https://cryptography.io |
 | Python 运行时（PyInstaller 打包） | 3.12 | PSF License | 解释器 | https://www.python.org |
+| Pillow | 13.0.0 | MIT-CMU | 桌面界面的图标、设备示意图和缩放 | https://python-pillow.org/ |
 | PyInstaller 引导程序 | 6.22.3 | GPLv2+ 带打包例外 | 生成单文件 exe | https://pyinstaller.org |
 
 ## 移植自 RustSimHub 的设计

@@ -7,16 +7,50 @@ import os
 import pathlib
 import shutil
 
-from . import gpt
+from . import gpt, paths
 
 CHUNK_SECTORS = 32768  # 16 MiB 一次
 MAX_TRACKED = 200000  # 最多保存这么多个不一致扇区的数据（约 100 MiB）
 FULL_DISK = '__full_disk__'
 MANIFEST = 'manifest.json'
+MAX_MANIFEST_BYTES = 1 << 20
 
 
 class BackupError(RuntimeError):
     pass
+
+
+def _image_name(name):
+    """GPT 名称来自设备。不要把路径、Windows 设备名或数据流当成镜像名。"""
+    if name == FULL_DISK:
+        return 'full-disk.img'
+    if (not isinstance(name, str) or not name or not name.isprintable() or name.endswith((' ', '.'))
+            or any(c in name for c in '<>:"/\\|?*') or pathlib.PureWindowsPath(name).is_reserved()):
+        raise BackupError('分区名不能安全地用作本地镜像文件名')
+    return f'{name}.img'
+
+
+def _selection(layout, names):
+    """从重新解析的 GPT 推导唯一文件名和范围，备份及离线复核共用。"""
+    by_name = {p['name']: p for p in layout['partitions']}
+    files, selected = set(), []
+    for name in names:
+        filename = _image_name(name)
+        if filename.casefold() in files or (name == FULL_DISK and name in by_name):
+            raise BackupError('备份的分区名或镜像文件名冲突')
+        files.add(filename.casefold())
+        if name == FULL_DISK:
+            start, count = 0, layout['disk_sectors']
+        elif name in by_name:
+            part = by_name[name]
+            start, count = part['first_sector'], part['sectors']
+        else:
+            raise BackupError(f'分区表中没有 {name}')
+        selected.append({'name': name, 'file': filename, 'first_sector': start, 'sectors': count,
+                         'bytes': count * gpt.SECTOR})
+    if not selected:
+        raise BackupError('没有选择备份分区')
+    return selected
 
 
 def checked_read(reader, start, count):
@@ -86,7 +120,7 @@ def write_manifest(folder, manifest):
         json.dump(manifest, stream, ensure_ascii=False, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(tmp, folder / MANIFEST)
+    paths.replace_local_report(tmp, folder / MANIFEST)
 
 
 def differing_sectors(a, b):
@@ -171,22 +205,16 @@ def run_backup(reader, folder, names, reread=True, progress=None, device=None, o
     if any(folder.iterdir()):
         raise BackupError('备份目录必须是新的空目录，不覆盖已有备份')
     layout, primary, backup = read_layout(reader, on_disk_sectors)
+    selection = _selection(layout, names)
     _write_new(folder / 'gpt-primary.bin', primary)
     _write_new(folder / 'gpt-backup.bin', backup)
     manifest = {'format': 1, 'tool': 'RustSimHub-UsbTool', 'created': datetime.datetime.now().isoformat(timespec='seconds'),
                 'device': device or {}, 'layout': layout, 'reread_verified': bool(reread), 'items': [], 'passed': False}
     write_manifest(folder, manifest)
-    by_name = {p['name']: p for p in layout['partitions']}
-    for name in names:
-        if name == FULL_DISK:
-            start, count, filename = 0, layout['disk_sectors'], 'full-disk.img'
-        else:
-            if name not in by_name:
-                raise BackupError(f'分区表中没有 {name}')
-            part = by_name[name]
-            start, count, filename = part['first_sector'], part['sectors'], f'{name}.img'
-        item = {'name': name, 'file': filename, 'first_sector': start, 'sectors': count,
-                'bytes': count * gpt.SECTOR, 'status': 'reading'}
+    for item in selection:
+        name, filename = item['name'], item['file']
+        start, count = item['first_sector'], item['sectors']
+        item['status'] = 'reading'
         manifest['items'].append(item)
         write_manifest(folder, manifest)
         partial = folder / (filename + '.partial')
@@ -237,33 +265,57 @@ def run_backup(reader, folder, names, reread=True, progress=None, device=None, o
     return manifest
 
 
-def verify_backup(folder):
-    """离线复核一个备份目录：清单完整、GPT 文件与清单一致、每个镜像长度与摘要一致。返回 (manifest, errors)。"""
+def _metadata(path, limit):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise BackupError(f'{path.name} 缺失、不是常规文件或过大')
+    with open(path, 'rb') as stream:
+        return stream.read(limit + 1)
+
+
+def verify_backup(folder, *, expected_digest=None):
+    """独立复核备份、主备 GPT、镜像路径及范围。可绑定准备阶段的清单摘要。"""
     folder = pathlib.Path(folder)
     errors = []
     try:
-        manifest = json.loads((folder / MANIFEST).read_text(encoding='utf-8'))
-    except (OSError, ValueError) as err:
+        raw = _metadata(folder / MANIFEST, MAX_MANIFEST_BYTES)
+        if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
+            return None, ['备份清单摘要与准备阶段不一致']
+        manifest = json.loads(raw.decode('utf-8'))
+    except (OSError, ValueError, BackupError, RecursionError) as err:
         return None, [f'无法读取备份清单：{err}']
-    if manifest.get('format') != 1 or manifest.get('passed') is not True:
+    if (not isinstance(manifest, dict) or not isinstance(manifest.get('layout'), dict)
+            or not isinstance(manifest.get('items'), list) or not all(isinstance(i, dict) for i in manifest['items'])
+            or not isinstance(manifest.get('reread_verified'), bool)):
+        return None, ['备份清单格式错误']
+    if type(manifest.get('format')) is not int or manifest['format'] != 1 or manifest.get('passed') is not True:
         errors.append('备份清单未标记为成功完成')
-    layout = manifest.get('layout') or {}
     try:
-        primary = (folder / 'gpt-primary.bin').read_bytes()
-        backup = (folder / 'gpt-backup.bin').read_bytes()
-        reparsed = gpt.parse_gpt(primary, backup, layout.get('disk_sectors', 0))
-        if reparsed != layout:
-            errors.append('GPT 文件与清单记录不一致')
-    except (OSError, gpt.GptError) as err:
-        errors.append(f'GPT 文件校验失败：{err}')
-    for item in manifest.get('items', []):
-        path = folder / item.get('file', '')
+        primary = _metadata(folder / 'gpt-primary.bin', gpt.PRIMARY_SECTORS * gpt.SECTOR)
+        secondary = _metadata(folder / 'gpt-backup.bin', gpt.BACKUP_SECTORS * gpt.SECTOR)
+        layout = gpt.parse_gpt(primary, secondary, gpt.disk_sectors_from_primary(primary))
+        if layout != manifest['layout']:
+            return None, ['GPT 文件与清单记录不一致']
+    except (OSError, ValueError, BackupError) as err:
+        return None, [f'GPT 文件校验失败：{err}']
+    try:
+        selection = _selection(layout, [item.get('name') for item in manifest['items']])
+    except BackupError as err:
+        return None, [str(err)]
+    for item, expected in zip(manifest['items'], selection):
+        if any(type(item.get(k)) is not type(v) or item[k] != v for k, v in expected.items()):
+            errors.append(f'{expected["name"]} 镜像文件名或扇区范围与 GPT 不符')
+            continue
+        path = folder / expected['file']
         if item.get('status') != 'verified':
             errors.append(f'{item.get("name")} 未完成校验（{item.get("status")}）')
             continue
-        if not path.is_file() or path.stat().st_size != item.get('bytes'):
-            errors.append(f'{item["name"]} 镜像缺失或长度不对')
-            continue
-        if file_sha256(path) != item.get('sha256'):
-            errors.append(f'{item["name"]} 镜像摘要与清单不一致')
+        if manifest['reread_verified'] and item.get('reread_sha256') != item.get('sha256'):
+            errors.append(f'{item["name"]} 二次回读摘要不一致')
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != expected['bytes']:
+                errors.append(f'{item["name"]} 镜像缺失、不是常规文件或长度不对')
+            elif file_sha256(path) != item.get('sha256'):
+                errors.append(f'{item["name"]} 镜像摘要与清单不一致')
+        except OSError as err:
+            errors.append(f'{item["name"]} 镜像复核失败：{err}')
     return manifest, errors

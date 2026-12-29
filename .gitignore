@@ -10,3 +10,36 @@ __pycache__/
 *.img
 *.bin
 *.mbn
+
+# 签名、配对和维护密钥
+*.key
+*.pem
+*.ppk
+*.p12
+*.pfx
+id_ed25519
+id_rsa
+id_ecdsa
+known_hosts
+known_hosts.old
+
+# 本机固件包、专用加载器和原始设备读数
+*.rshpack
+*.rshpack.partial
+*firehose*.elf
+*.img.partial
+*.img.read2
+*.img.mismatch.txt
+*.bin.partial
+*.mbn.partial
+active-device.json
+device.json
+device.json.partial
+dryrun-report.json
+/backups/
+/write-attempts/
+/writes/
+/packs/
+/health/*/report.json
+/jobs/job-*.json
+/logs/job-*.log

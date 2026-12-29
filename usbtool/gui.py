@@ -7,8 +7,10 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, backup, board_id, detect, dryrun, emmc_life, header, paths, policy, theme, worker
+from . import __version__, backup, board_id, detect, dryrun, emmc_life, fleet, header, health, paths, policy, theme, worker
+from .dashboard import Dashboard
 from .gui_flash import FlashTab
+from .theme import px
 from .gui_wifi import WifiTab
 from .edl_link import default_loader, loader_digest
 
@@ -22,90 +24,155 @@ class App:
         self.proc = None
         self.device = None
         self.layout = None
-        root.title(f'RustSimHub USB 工具 {__version__}（GPLv3）')
-        scale = root.winfo_fpixels('1i') / 96  # 高 DPI 屏按比例放大窗口
-        height = min(int(900 * scale), int(root.winfo_screenheight() * 0.9))
-        root.geometry(f'{int(1040 * scale)}x{height}')
-        root.minsize(int(860 * scale), int(700 * scale))
-        family = theme.apply(root)
-        self.banner = header.Banner(root, family)
-        self.banner.pack(fill='x')
-
-        top = ttk.LabelFrame(root, text=' 9008 连接 ')
-        top.pack(fill='x', padx=12, pady=(10, 6))
-        self.loader = tk.StringVar()
-        ttk.Label(top, text='Firehose 加载器：').grid(row=0, column=0, sticky='w', padx=4, pady=3)
-        ttk.Entry(top, textvariable=self.loader).grid(row=0, column=1, sticky='ew', padx=4)
-        ttk.Button(top, text='选择…', command=self.pick_loader).grid(row=0, column=2, padx=4)
-        builtin = default_loader()
-        self.loader.set(builtin or '')
-        self.loader_label = ttk.Label(top, text='已内置，无需选择（也可以手动换一个）' if builtin
-                                      else '未选择（需要你自己提供 prog_emmc_firehose_8916.mbn）')
-        self.loader_label.grid(row=1, column=1, sticky='w', padx=4)
-        ttk.Button(top, text='检测 9008 设备', command=self.detect, style='Accent.TButton').grid(row=2, column=0, padx=4, pady=3, sticky='w')
-        self.device_var = tk.StringVar()
-        self.device_box = ttk.Combobox(top, textvariable=self.device_var, state='readonly')
-        self.device_box.grid(row=2, column=1, sticky='ew', padx=4)
-        self.reset_after = tk.BooleanVar(value=False)
-        ttk.Checkbutton(top, text='完成后让设备正常重启', variable=self.reset_after).grid(row=2, column=2, padx=4)
-        ttk.Button(top, text='识别型号', command=self.probe).grid(row=3, column=0, padx=4, pady=3, sticky='w')
-        self.board_label = ttk.Label(top, text='棒子型号：未识别（进入 9008 后点“识别型号”）')
-        self.board_label.grid(row=3, column=1, columnspan=2, sticky='w', padx=4)
-        top.columnconfigure(1, weight=1)
         self.devices = []
-
-        tabs = ttk.Notebook(root)
-        tabs.pack(fill='both', expand=True, padx=12)
+        self.running_job = self.wait_job = None
+        self.wait_token = 0
+        self.last_ports = ()
+        self.scan_pending = False
+        self.last_result = None
+        self.error_reported = False
+        self._logs = []
+        self.log_window = None
+        self.loader = tk.StringVar(value=default_loader() or '')
+        self.reset_after = tk.BooleanVar(value=False)
+        self.device_var = tk.StringVar()
+        theme.apply(root)
+        root.title(f'RustFlashKit   ·   RustSimHub USB 工具   {__version__}')
+        width = min(px(1184), int(root.winfo_screenwidth()*.95))
+        height = min(px(850), int(root.winfo_screenheight()*.90))
+        root.geometry(f'{width}x{height}')
+        root.minsize(min(width, px(1020)), min(height, px(695)))
+        side = header.sidebar(root)
+        self.banner = header.Banner(self)
+        tabs = self.pages = self.banner.pages
+        header.nav_buttons(side, tabs, self)
+        self.dashboard = Dashboard(tabs, self)
         self.flash_tab = FlashTab(tabs, self)
         self.build_backup_tab(tabs)
         self.build_dryrun_tab(tabs)
-        WifiTab(tabs, self)
+        self.wifi_tab = WifiTab(tabs, self)
         self.build_life_tab(tabs)
-        self.build_later_tab(tabs)
+        self.build_settings(tabs)
+        tabs.select('home')
+        self.show_health_records()
+        root.protocol('WM_DELETE_WINDOW', self.on_close)
+        root.bind('<F5>', lambda _: self.detect())
+        root.bind('<Control-l>', lambda _: self.show_logs())
+        root.after(75, self.pump)
+        root.after(250, self._passive_scan)
 
-        bottom = ttk.Frame(root)
-        bottom.pack(side='bottom', fill='x', padx=12, pady=8, before=tabs)
-        self.progress = ttk.Progressbar(bottom, maximum=1000, style='Accent.Horizontal.TProgressbar')
-        self.progress.pack(fill='x')
-        self.status = ttk.Label(bottom, text='就绪。9008 部分只读，不会写入任何分区。', style='Muted.TLabel')
-        self.status.pack(fill='x')
-        self.log = theme.text_widget(bottom, height=5, wrap='word')
-        self.log.pack(fill='both', expand=True)
-        self.cancel_button = ttk.Button(bottom, text='取消当前操作', command=self.cancel, state='disabled')
-        self.cancel_button.pack(anchor='e', pady=3)
-        root.after(100, self.pump)
+    def show_health_records(self):
+        self.dashboard.update(fleet.summarize())
 
-    # ---------- 界面构造 ----------
+    def _health_job(self, wait=False):
+        try:
+            label = health.validate_label(self.health_label.get().strip())
+            batch = self.health_batch.get().strip()
+            if len(batch) > 64:
+                raise ValueError('批次名称最多 64 个字符。')
+        except ValueError as err:
+            messagebox.showwarning('核对编号与批次', str(err))
+            return
+        job = self.base_job('health', wait=wait)
+        if job:
+            job.update(label=label, batch=batch, reset_after=False)
+        return job
+
+    def start_health(self):
+        job = self._health_job()
+        if job:
+            self.launch(job, timeout=None)
+
+    def wait_health(self):
+        if self.wait_job:
+            self._end_wait('已取消等待，未连接设备。')
+            return
+        job = self._health_job(wait=True)
+        if not job:
+            return
+        devices, notes = detect.detect()
+        if self._scan_failed(notes):
+            messagebox.showwarning('端口枚举异常', '请先检查驱动，再开始等待。')
+            return
+        self.wait_token += 1
+        self.wait_job = job
+        self.wait_until = time.monotonic()+300
+        self.wait_gone = bool(devices)
+        self.dashboard.wait_btn.config(text='停止等待')
+        self.dashboard.start_btn.config(state='disabled')
+        self._wait_tick(self.wait_token)
+
+    def _end_wait(self, message):
+        self.wait_token += 1
+        self.wait_job = None
+        self.dashboard.wait_btn.config(text='等待插入')
+        self.dashboard.start_btn.config(state='normal')
+        self.dashboard.hint.config(text=message)
+        self.banner.say('idle', message)
+
+    def _wait_tick(self, token):
+        if token != self.wait_token or not self.wait_job:
+            return
+        if time.monotonic() >= self.wait_until:
+            self._end_wait('已等待 5 分钟，未连接设备。')
+            return
+        devices, notes = detect.detect()
+        self._set_devices(devices, notes)
+        if self._scan_failed(notes) or len(devices) > 1:
+            self._end_wait('设备枚举异常或发现多台 9008，请只接一台再检测。')
+            return
+        if self.wait_gone:
+            self.wait_gone = bool(devices)
+        elif devices:
+            job = self.wait_job
+            job.update(mode=devices[0]['mode'], port=devices[0]['port'])
+            self._end_wait(f'{job["label"]} 已接入，正在启动只读体检…')
+            self.launch(job, timeout=None)
+            return
+        message = self.wait_job['label'] + (' · 请先拔掉当前设备' if self.wait_gone else ' · 按住按键插入，约 3 秒后松开')
+        self.banner.say('busy', message)
+        self.dashboard.hint.config(text=message)
+        self.root.after(250, lambda: self._wait_tick(token))
+
     def build_backup_tab(self, tabs):
         frame = ttk.Frame(tabs)
-        tabs.add(frame, text='分区表与备份')
+        tabs.add(frame, key='backup')
+        ttk.Label(frame, text='读取与保存分区', style='Title.TLabel').pack(anchor='w', padx=4, pady=(0, px(8)))
         bar = ttk.Frame(frame)
         bar.pack(fill='x', pady=4)
         self.probe_button = ttk.Button(bar, text='读取分区表', command=self.probe, style='Accent.TButton')
         self.probe_button.pack(side='left', padx=4)
         self.full_disk = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar, text='同时全盘备份', variable=self.full_disk).pack(side='left', padx=4)
+        actions = ttk.Frame(frame)
+        actions.pack(fill='x', pady=px(7))
+        ttk.Checkbutton(actions, text='同时全盘备份', variable=self.full_disk).pack(side='left', padx=4)
         self.reread = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar, text='二次回读校验（推荐）', variable=self.reread).pack(side='left', padx=4)
+        ttk.Checkbutton(actions, text='二次回读校验（推荐）', variable=self.reread).pack(side='left', padx=4)
         self.vote = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar, text='不一致时多数表决', variable=self.vote).pack(side='left', padx=4)
+        ttk.Checkbutton(actions, text='不一致时多数表决', variable=self.vote).pack(side='left', padx=4)
         self.backup_button = ttk.Button(bar, text='备份所选分区', command=self.start_backup, state='disabled', style='Accent.TButton')
         self.backup_button.pack(side='left', padx=4)
         ttk.Button(bar, text='复核备份…', command=self.verify_existing).pack(side='left', padx=4)
         ttk.Button(bar, text='打开目录', command=lambda: self.open_folder(paths.backups_dir())).pack(side='right', padx=4)
         columns = ('index', 'name', 'first', 'size', 'note')
-        self.tree = ttk.Treeview(frame, columns=columns, show='headings', selectmode='extended', height=9)
+        body = ttk.Frame(frame)
+        self.tree = ttk.Treeview(body, columns=columns, show='headings', selectmode='extended', height=9)
         for col, text, width in zip(columns, ('序号', '名称', '起始扇区', '大小', '说明'), (50, 130, 110, 120, 380)):
-            self.tree.heading(col, text=text)
-            self.tree.column(col, width=width, anchor='w')
-        self.tree.pack(fill='both', expand=True, padx=4, pady=4)
+            self.tree.heading(col, text=text, anchor='w')
+            self.tree.column(col, width=px(width), anchor='w')
+        body.pack(fill='both', expand=True)
+        scroll = ttk.Scrollbar(body, command=self.tree.yview)
+        scroll.pack(side='right', fill='y')
+        self.tree.config(yscrollcommand=scroll.set)
+        self.tree.pack(side='left', fill='both', expand=True, padx=4, pady=4)
         ttk.Label(frame, text='按住 Ctrl 或 Shift 可多选。备份只读设备，结果保存在程序目录 .local\\backups\\。').pack(anchor='w', padx=4)
 
     def build_dryrun_tab(self, tabs):
         frame = ttk.Frame(tabs)
-        tabs.add(frame, text='刷写演练')
+        tabs.add(frame, key='dry')
+        ttk.Label(frame, text='离线核对写入计划', style='Title.TLabel').pack(anchor='w', padx=4, pady=(0, px(8)))
         ttk.Label(frame, text='演练只核对：目标分区是否允许、镜像大小/格式/摘要、是否已有同一设备的已校验备份。不会连接或写入设备。',
-                  wraplength=840).pack(anchor='w', padx=4, pady=4)
+                  wraplength=px(680), style='Muted.TLabel').pack(anchor='w', padx=4, pady=4)
         row = ttk.Frame(frame)
         row.pack(fill='x', padx=4)
         self.backup_dir = tk.StringVar()
@@ -123,18 +190,19 @@ class App:
             ttk.Entry(r, textvariable=image).pack(side='left', fill='x', expand=True)
             ttk.Button(r, text='镜像…', command=lambda v=image, e=enabled: self.pick_image(v, e)).pack(side='left', padx=2)
             ttk.Label(r, text='期望 SHA256（可选）').pack(side='left')
-            ttk.Entry(r, textvariable=digest, width=24).pack(side='left', padx=2)
+            ttk.Entry(r, textvariable=digest, width=18).pack(side='left', padx=2)
             self.write_rows.append((target, enabled, image, digest))
         ttk.Label(frame, text=f'禁写（硬编码，不可更改）：{", ".join(sorted(policy.DENIED_NAMES))}',
-                  wraplength=880, style='Danger.TLabel').pack(anchor='w', padx=4, pady=4)
+                  wraplength=px(680), style='Danger.TLabel').pack(anchor='w', padx=4, pady=4)
         ttk.Button(frame, text='运行演练', command=self.run_dryrun, style='Accent.TButton').pack(anchor='w', padx=4)
         self.dry_text = theme.text_widget(frame, height=10, wrap='word')
         self.dry_text.pack(fill='both', expand=True, padx=4, pady=4)
 
     def build_life_tab(self, tabs):
         frame = ttk.Frame(tabs)
-        tabs.add(frame, text='芯片寿命')
-        ttk.Label(frame, wraplength=880, justify='left', text=(
+        tabs.add(frame, key='life')
+        ttk.Label(frame, text='查看 eMMC 状态', style='Title.TLabel').pack(anchor='w', padx=4, pady=(0, px(8)))
+        ttk.Label(frame, wraplength=px(680), style='Muted.TLabel', justify='left', text=(
             '只读。棒子正常开机时，经 USB 网络和维护 SSH 读取系统里的寿命信息，这是最可靠的方式。'
             '9008 下能否读到取决于加载器，UFI003 常用的 8916 加载器不支持。')).pack(anchor='w', padx=6, pady=6)
         self.life_ssh = tk.StringVar(value='root@10.55.0.2')
@@ -185,70 +253,192 @@ class App:
             self.show_life('正在连接 9008…')
             self.launch(job, timeout=PROBE_TIMEOUT)
 
-    def build_later_tab(self, tabs):
+    def build_settings(self, tabs):
         frame = ttk.Frame(tabs)
-        tabs.add(frame, text='短信/通话导出')
-        ttk.Label(frame, wraplength=840, justify='left', text=(
-            '尚未实现。计划：用 Wi-Fi 重连页同一个已授权连接，经设备已有的查询接口导出短信和通话记录。'
-            '不会绕过设备鉴权，也不会直接改写设备数据库。')).pack(anchor='w', padx=8, pady=8)
+        tabs.add(frame, key='settings')
+        ttk.Label(frame, text='9008 连接', style='Title.TLabel').pack(anchor='w', pady=(0, px(7)))
+        ttk.Label(frame, text='按住设备按键插入 USB，保持约 3 秒再松开。VMware 弹窗请选择连接到主机。',
+                  style='Muted.TLabel').pack(anchor='w')
+        row = ttk.Frame(frame)
+        row.pack(fill='x', pady=(px(15), px(10)))
+        self.device_box = ttk.Combobox(row, textvariable=self.device_var, state='readonly')
+        self.device_box.pack(side='left', fill='x', expand=True)
+        theme.icon_button(row, '检测设备', 'refresh', self.detect).pack(side='left', padx=px(8))
+        ttk.Button(row, text='识别型号', command=self.probe, style='Accent.TButton').pack(side='left')
+        self.board_label = ttk.Label(frame, text='尚未识别型号', style='Muted.TLabel')
+        self.board_label.pack(anchor='w')
+        ttk.Checkbutton(frame, text='读取分区表、手动备份或查询寿命后，请求设备正常重启',
+                        variable=self.reset_after).pack(anchor='w', pady=px(13))
+        ttk.Separator(frame).pack(fill='x', pady=px(10))
+        ttk.Label(frame, text='Firehose 加载器', style='Title.TLabel').pack(anchor='w', pady=(px(9), px(5)))
+        self.loader_label = ttk.Label(frame, text='使用内置加载器，摘要已核对' if self.loader.get() else
+                                      '请选择来源可信的 prog_emmc_firehose_8916.mbn 文件。', style='Muted.TLabel')
+        self.loader_label.pack(anchor='w')
+        loader = ttk.Frame(frame)
+        loader.pack(fill='x', pady=px(12))
+        ttk.Entry(loader, textvariable=self.loader, state='readonly').pack(side='left', fill='x', expand=True)
+        ttk.Button(loader, text='选择文件…', command=self.pick_loader).pack(side='left', padx=(px(8), 0))
+        if default_loader():
+            ttk.Button(loader, text='恢复内置', command=self.use_builtin_loader).pack(side='left', padx=(px(8), 0))
+        ttk.Separator(frame).pack(fill='x', pady=px(11))
+        ttk.Label(frame, text='连接排查', style='Title.TLabel').pack(anchor='w', pady=(px(10), px(6)))
+        for hint in ('检查设备管理器中是否有 05C6:9008。刷写需要 WinUSB，串口可用于只读检测。',
+                     '连接后马上断开时，先检查虚拟机的 USB 接管、供电和插口，再尝试“等待插入”。',
+                     '设备已正常开机时，使用左侧 USB 配网。此时无需进入 9008。',
+                     '快捷键    F5 检测设备    Ctrl + L 操作日志    Ctrl + 1 至 8 切换页面'):
+            ttk.Label(frame, text=hint, style='Muted.TLabel').pack(anchor='w', pady=px(4))
 
-    # ---------- 动作 ----------
+    def use_builtin_loader(self):
+        path = default_loader()
+        self.loader.set(path or '')
+        self.loader_label.config(text='使用内置加载器，摘要已核对' if path else '内置加载器不可用')
+
     def append_log(self, text, tag=None):
         if tag is None and ('失败' in text or text.startswith('错误')):
             tag = 'error'
-        self.log.insert('end', time.strftime('%H:%M:%S '), 'time')
-        self.log.insert('end', text + '\n', tag or ())
+        stamp = time.strftime('%H:%M:%S  ')
+        self._logs.append((stamp, text[:8192], tag))
+        if len(self._logs) > 1200:
+            del self._logs[:200]
+        if self.log_window and self.log_window.winfo_exists():
+            self._insert_logs(self._logs[-1:])
+
+    def _insert_logs(self, rows):
+        self.log.config(state='normal')
+        for stamp, text, tag in rows:
+            self.log.insert('end', stamp, 'time')
+            self.log.insert('end', text+'\n', tag or ())
+        if int(self.log.index('end-1c').split('.')[0]) > 3000:
+            self.log.delete('1.0', '501.0')
         self.log.see('end')
+        self.log.config(state='disabled')
+
+    def show_logs(self):
+        if self.log_window and self.log_window.winfo_exists():
+            self.log_window.deiconify()
+            self.log_window.lift()
+            return
+        window = self.log_window = tk.Toplevel(self.root)
+        window.title('操作日志 · RustFlashKit')
+        window.geometry(f'{px(820)}x{px(500)}')
+        window.transient(self.root)
+        body = ttk.Frame(window, padding=px(16))
+        body.pack(fill='both', expand=True)
+        bar = ttk.Frame(body)
+        bar.pack(fill='x', pady=(0, px(10)))
+        ttk.Label(bar, text='本次会话', style='Title.TLabel').pack(side='left')
+        theme.icon_button(bar, '日志目录', 'folder', lambda: self.open_folder(paths.local_dir()/'logs')).pack(side='right')
+        self.log = theme.text_widget(body, wrap='word')
+        scroll = ttk.Scrollbar(body, command=self.log.yview)
+        scroll.pack(side='right', fill='y')
+        self.log.config(yscrollcommand=scroll.set)
+        self.log.pack(fill='both', expand=True)
+        self._insert_logs(self._logs)
+        window.bind('<Escape>', lambda _: window.destroy())
 
     def pick_loader(self):
+        if self.busy():
+            messagebox.showinfo('请稍候', '已有操作正在进行，不能更换加载器。')
+            return
         path = filedialog.askopenfilename(title='选择 Firehose 加载器', filetypes=[('加载器', '*.mbn *.elf *.bin'), ('所有文件', '*.*')])
         if not path:
             return
+        try:
+            digest = loader_digest(path)
+        except OSError as err:
+            messagebox.showerror('无法读取加载器', str(err))
+            return
         self.loader.set(path)
-        digest = loader_digest(path)
-        self.loader_label.config(text=policy.KNOWN_LOADERS.get(digest, f'未知加载器 sha256 {digest[:16]}…（使用前会再次确认）'))
+        self.loader_label.config(text=policy.KNOWN_LOADERS.get(digest, f'未知加载器 SHA256 {digest[:16]}…（只读连接前须确认）'))
+
+    @staticmethod
+    def _scan_failed(notes):
+        return any('枚举失败' in n for n in notes)
+
+    def _passive_scan(self):
+        if not self.proc and not self.wait_job and self.flash_tab.phase_index is None:
+            self._scan(False)
+        self.root.after(2500, self._passive_scan)
 
     def detect(self):
-        self.devices, notes = detect.detect()
-        names = [f'{d["mode"]}  {d["port"]}  {d["description"]}' for d in self.devices]
+        if self.proc or self.wait_job or self.flash_tab.phase_index is not None:
+            return
+        self._scan(True)
+
+    def _scan(self, manual):
+        if self.scan_pending:
+            return
+        self.scan_pending = True
+        def scan():
+            try:
+                devices, notes = detect.detect()
+            except Exception as err:
+                devices, notes = [], [f'枚举失败：{err}']
+            self.events.put(dict(type='scan', devices=devices, notes=notes, manual=manual))
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _set_devices(self, devices, notes, manual=False):
+        failed = self._scan_failed(notes)
+        ports = tuple((d['mode'], d['port']) for d in devices)
+        if ports != self.last_ports or failed:
+            self.invalidate_selection()
+        if manual or ports != self.last_ports:
+            self.append_log(f'找到 {len(devices)} 个 9008 设备')
+            for note in notes:
+                self.append_log('提示：'+note)
+        self.last_ports = ports
+        self.devices = devices
+        names = [f'{d["mode"]}   {d["port"]}    {d["description"]}' for d in devices]
         self.device_box['values'] = names
-        if names:
+        if len(names) == 1:
             self.device_box.current(0)
         else:
-            self.device_var.set('')
-        self.append_log(f'找到 {len(self.devices)} 个 9008 设备' + ('' if names else '（确认已按键进入 9008 并安装驱动）'))
-        if names:
-            self.banner.say('happy', f'找到 {len(names)} 个 9008 设备')
-        else:
-            self.banner.say('worried', '没有找到 9008 设备')
-        for n in notes:
-            self.append_log('提示：' + n)
+            self.device_var.set('未连接 9008 设备' if not names else '请只接入一个设备')
+        self.banner.devices(devices, failed)
+        self.dashboard.set_devices(devices, failed)
+        if manual:
+            self.banner.say('worried' if failed else 'idle', '端口枚举异常，请查看日志' if failed else
+                            f'检测完成，发现 {len(devices)} 台 9008 设备')
+
+    def invalidate_selection(self):
+        self.device = self.layout = None
+        self.board_label.config(text='尚未识别型号')
+        self.backup_button.config(state='disabled')
+        self.tree.delete(*self.tree.get_children())
 
     def chosen_device(self):
-        index = self.device_box.current()
-        if index < 0 or index >= len(self.devices):
-            messagebox.showwarning('没有设备', '先点“检测 9008 设备”并选择一个设备')
+        devices, notes = detect.detect()
+        self._set_devices(devices, notes)
+        if len(devices) != 1 or self._scan_failed(notes):
+            messagebox.showwarning('检查连接', '需要一个可识别的 9008 设备，请在连接设置中检查端口。')
             return None
-        return self.devices[index]
+        return devices[0]
 
-    def base_job(self, action):
-        if self.proc is not None:
-            messagebox.showinfo('请稍候', '已有操作在进行')
+    def busy(self):
+        return self.proc is not None or self.wait_job is not None or self.flash_tab.phase_index is not None
+
+    def base_job(self, action, wait=False):
+        if self.busy():
+            messagebox.showinfo('请稍候', '已有任务或等待中的操作，请先完成或停止等待。')
             return None
         loader = self.loader.get()
         if not loader or not os.path.isfile(loader):
-            messagebox.showwarning('缺少加载器', '先选择 Firehose 加载器文件')
+            self.pages.select('settings')
+            messagebox.showwarning('缺少加载器', '请先选择 Firehose 加载器文件。')
             return None
-        device = self.chosen_device()
+        device = {'mode': 'usb', 'port': ''} if wait else self.chosen_device()
         if device is None:
             return None
-        allow_unknown = False
-        if loader_digest(loader) not in policy.KNOWN_LOADERS:
-            if not messagebox.askyesno('未知加载器', '这个加载器不在已知名单中，它会在设备内存里运行。\n确认来源可信并继续吗？'):
-                return None
-            allow_unknown = True
-        return {'action': action, 'loader': loader, 'allow_unknown_loader': allow_unknown, 'mode': device['mode'],
-                'port': device['port'], 'reset_after': self.reset_after.get()}
+        try:
+            digest = loader_digest(loader)
+        except OSError as err:
+            messagebox.showerror('加载器不可用', str(err))
+            return None
+        allow_unknown = digest not in policy.KNOWN_LOADERS
+        if allow_unknown and not messagebox.askyesno('未知加载器', '这个加载器不在已知名单中，它会在设备内存里运行。\n确认来源可信并继续吗？'):
+            return None
+        return {'action': action, 'loader': loader, 'allow_unknown_loader': allow_unknown, 'loader_sha256': digest,
+                'mode': device['mode'], 'port': device['port'], 'reset_after': self.reset_after.get()}
 
     def probe(self):
         job = self.base_job('probe')
@@ -265,14 +455,35 @@ class App:
         job = self.base_job('backup')
         if not job:
             return
-        job.update(partitions=names, reread=self.reread.get(), vote=self.vote.get(), backup_base=str(paths.backups_dir()))
+        if not self.layout:
+            messagebox.showwarning('重新核对', '连接已变化，请先重新读取分区表。')
+            return
+        job.update(expected_gpt=self.layout['gpt_sha256'], partitions=names, reread=self.reread.get(), vote=self.vote.get(), backup_base=str(paths.backups_dir()))
         self.launch(job, timeout=None)
 
     def launch(self, job, timeout):
         self.append_log(f'开始：{job["action"]}')
         self.banner.say('busy')
-        self.proc = worker.start(job)
-        self.cancel_button.config(state='normal')
+        try:
+            self.proc = worker.start(job)
+        except (OSError, ValueError) as err:
+            if job['action'] == 'preflight':
+                self.flash_tab.unlock()
+                self.flash_tab.state.set('预检无法启动，请查看操作日志。')
+            self.handle({'type': 'error', 'message': str(err)})
+            return
+        self.running_job = job
+        self.last_result = None
+        self.error_reported = False
+        self.read_started = None
+        self.progress['value'] = 0
+        if job['action'] not in ('flash', 'write'):
+            self.cancel_button.pack(side='right', padx=px(8))
+        self.progress.pack(side='right', padx=px(8))
+        if job['action'] == 'health':
+            self.dashboard.hint.config(text=job['label']+' 正在体检，请保持连接。')
+        if job['action'] in ('flash', 'probe'):
+            self.invalidate_selection()
         self.probe_button.config(state='disabled')
         self.backup_button.config(state='disabled')
         proc = self.proc
@@ -291,7 +502,22 @@ class App:
             self.append_log('操作超时，已结束工作进程。设备可能仍停在 9008/Firehose，请检查后再操作，不要盲目重试。')
             proc.kill()
 
+    def on_close(self):
+        if self.proc is not None:
+            if self.running_job['action'] in ('flash', 'write'):
+                messagebox.showwarning('写入保护', '刷写阶段不能关闭窗口或取消，请保持连接。')
+                return
+            self.cancel()
+            return
+        if self.flash_tab.phase_index is not None:
+            if not messagebox.askyesno('停止等待', '关闭后不会继续刷写。已写入的部分不会自动恢复，确认关闭？'):
+                return
+            self.flash_tab.stop_waiting()
+        self.root.destroy()
+
     def cancel(self):
+        if self.running_job and self.running_job['action'] in ('flash', 'write'):
+            return
         if self.proc is not None and self.proc.poll() is None:
             if messagebox.askyesno('取消', '结束当前操作？已读的部分保留为 .partial 文件，不会被当成有效备份。'):
                 self.proc.kill()
@@ -302,22 +528,51 @@ class App:
                 self.handle(self.events.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(100, self.pump)
+        finally:
+            self.root.after(80, self.pump)
 
     def handle(self, event):
         kind = event.get('type')
+        if kind == 'scan':
+            self.scan_pending = False
+            if not self.busy():
+                self._set_devices(event['devices'], event['notes'], event['manual'])
+            return
+        if kind == 'result':
+            self.last_result = event
         if kind == 'log':
             if event['message'].strip():
                 self.append_log(event['message'])
         elif kind == 'progress':
             self.progress['value'] = event['done'] * 1000 // max(event['total'], 1)
-            self.status.config(text=f'{event["label"]}：{event["done"] * 100 // max(event["total"], 1)}%')
+            label, done, total = event['label'], event['done'], max(event['total'], 1)
+            info = f'{label}   {done * 100 // total}%'
+            if label.endswith('全盘两遍读取'):
+                now = time.monotonic()
+                if not self.read_started:
+                    self.read_started = (now, done)
+                start, first = self.read_started
+                if now-start >= 1 and done > first:
+                    speed = (done-first)/(now-start)
+                    eta = round((total-done)/speed)
+                    info += f'    {speed/2048:.1f} MiB/s    预计剩余 {eta//60:02}:{eta%60:02}'
+                self.dashboard.hint.config(text=info)
+            self.status.config(text=info)
         elif kind == 'device':
             self.device = event['device']
             chip = {True: 'MSM8916 ✓', False: '非 MSM8916', None: '未读到（设备可能已在 Firehose 模式）'}[self.device.get('chip_ok')]
             self.append_log(f'芯片：{chip}  HWID {self.device.get("hwid")}')
             if self.device.get('note'):
                 self.append_log('提示：' + self.device['note'])
+        elif kind == 'result' and event['action'] == 'health':
+            self.show_health_records()
+            self.append_log(health.format_report(event['report']) + f'\n报告：{event["folder"]}')
+            status = event['report']['status']
+            self.banner.say('happy' if status == 'read_stable' else 'worried',
+                            event['report']['label'] + ' · ' + fleet.STATUS_TEXT[status])
+            self.dashboard.hint.config(text=self.banner.message)
+        elif kind == 'result' and event['action'] == 'preflight':
+            self.flash_tab.show_preflight(event['result'])
         elif kind == 'result' and event['action'] == 'flash':
             self.flash_tab.on_result(event)
         elif kind == 'result' and event['action'] == 'storage':
@@ -335,6 +590,7 @@ class App:
             self.backup_dir.set(event['folder'])
             messagebox.showinfo('备份完成', f'备份已保存并校验：\n{event["folder"]}')
         elif kind == 'error':
+            self.error_reported = True
             self.append_log('错误：' + event['message'])
             self.banner.say('worried')
             if self.flash_tab.phase_index is not None:
@@ -342,14 +598,29 @@ class App:
                 return
             messagebox.showerror('操作失败', event['message'] + '\n\n没有自动重试，也没有自动重启设备。')
         elif kind == 'exit' and event['proc'] is self.proc:
+            self.show_health_records()
             if self.life_text.get('1.0', 'end').startswith('正在连接'):
                 self.show_life('读取失败，详见下方日志。未写入设备。')
-            self.proc = None
-            self.cancel_button.config(state='disabled')
+            action = self.running_job['action']
+            self.running_job = self.proc = None
+            self.cancel_button.pack_forget()
+            self.progress.pack_forget()
+            if not self.last_result or event['code']:
+                if action == 'health':
+                    self.dashboard.hint.config(text='体检未完成，请查看操作日志。')
+                if action == 'flash':
+                    self.flash_tab.pending_next = None
+                if not self.error_reported:
+                    self.banner.say('worried', '任务中断，请检查日志和设备状态。')
+            if action == 'preflight':
+                if not self.last_result or event['code']:
+                    self.flash_tab.fingerprint = None
+                    self.flash_tab.state.set('预检未完成或未通过。未写入设备，请检查操作日志。')
+                self.flash_tab.unlock()
             self.probe_button.config(state='normal')
             self.backup_button.config(state='normal' if self.layout else 'disabled')
-            self.status.config(text=f'工作进程结束（退出码 {event["code"]}）')
-            self.flash_tab.on_exit()
+            if action == 'flash':
+                self.flash_tab.on_exit()
 
     def show_layout(self, layout, warnings):
         self.layout = layout
@@ -395,7 +666,7 @@ class App:
         report = dryrun.run_dryrun(self.backup_dir.get(), writes)
         path = dryrun.save_report(report, paths.dryruns_dir())
         self.dry_text.delete('1.0', 'end')
-        self.dry_text.insert('end', dryrun.format_report(report) + f'\n\n报告已保存：{path}\n本版本没有真实写入功能。')
+        self.dry_text.insert('end', dryrun.format_report(report) + f'\n\n报告已保存：{path}\n本次演练未连接设备。')
         self.banner.say('happy' if report['passed'] else 'worried',
                         '演练通过（未写入设备）' if report['passed'] else '演练未通过，请查看报告')
 

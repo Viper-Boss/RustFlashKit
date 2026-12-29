@@ -24,25 +24,25 @@ class WifiTab:
         self.networks = []
         frame = ttk.Frame(tabs)
         tabs.add(frame, text='USB 首次设置 / Wi-Fi')
-        ttk.Label(frame, wraplength=840, justify='left', text=(
-            'USB 连接后先点「连接并核对设备」。新棒子点「创建管理员」，已有管理员点「管理员密码登录」。'
-            '试连成功后点「确认保存」。以后用同一账号在网页上管理。'
-            '已授权的工具钥匙仍可直接登录。')).pack(anchor='w', padx=6, pady=4)
+        ttk.Label(frame, text='首次设置与 Wi-Fi 重连', style='Title.TLabel').pack(anchor='w', padx=6)
+        ttk.Label(frame, wraplength=theme.px(695), style='Muted.TLabel', text=(
+            '设备正常开机后，先核对设备再创建管理员或登录。选择网络试连接，成功后点击「确认保存」。'
+            '已授权的工具钥匙可直接登录。')).pack(anchor='w', padx=6, pady=(theme.px(6), theme.px(14)))
 
         row = ttk.Frame(frame)
         row.pack(fill='x', padx=6, pady=2)
         ttk.Label(row, text='设备地址：').pack(side='left')
         saved = edge_store.load_device()
         self.address = tk.StringVar(value=saved['address'] if saved else edge.DEFAULT_ADDRESS)
-        ttk.Entry(row, textvariable=self.address, width=22).pack(side='left')
-        self.connect_button = ttk.Button(row, text='连接并核对设备', command=self.connect)
+        ttk.Entry(row, textvariable=self.address, width=17).pack(side='left')
+        self.connect_button = ttk.Button(row, text='核对设备', command=self.connect, style='Accent.TButton')
         self.connect_button.pack(side='left', padx=4)
         self.pair_button = ttk.Button(row, text='申请授权', command=self.pair, state='disabled')
         self.pair_button.pack(side='left', padx=4)
         self.login_button = ttk.Button(row, text='工具钥匙登录', command=self.login, state='disabled')
         self.login_button.pack(side='left', padx=4)
-        ttk.Button(row, text='忘记此设备', command=self.forget).pack(side='right')
-        self.device_label = ttk.Label(frame, text='未连接')
+        ttk.Button(row, text='忘记设备', command=self.forget).pack(side='right')
+        self.device_label = ttk.Label(frame, text='未连接', wraplength=theme.px(700), style='Muted.TLabel')
         self.device_label.pack(anchor='w', padx=6)
         owner_actions = ttk.Frame(frame)
         owner_actions.pack(fill='x', padx=6, pady=4)
@@ -54,7 +54,7 @@ class WifiTab:
         self.owner_login_button.pack(side='left', padx=4)
 
         body = ttk.Frame(frame)
-        body.pack(fill='both', expand=True, padx=6, pady=4)
+        body.pack(fill='both', expand=True, padx=6, pady=theme.px(14))
         left = ttk.Frame(body)
         left.pack(side='left', fill='both', expand=True)
         self.list_button = ttk.Button(left, text='读取设备已发现的网络', command=self.load_networks, state='disabled')

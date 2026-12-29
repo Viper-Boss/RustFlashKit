@@ -3,6 +3,19 @@
 import os
 import pathlib
 import sys
+import time
+
+
+def replace_local_report(source, target):
+    """Windows 扫描程序可短暂占用 JSON 文件；仅重试本机原子重命名，不重试设备 I/O。"""
+    for attempt in range(6):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as err:
+            if os.name != 'nt' or getattr(err, 'winerror', None) not in (5, 32, 33) or attempt == 5:
+                raise
+            time.sleep(0.01 * 2 ** attempt)
 
 
 def app_dir():

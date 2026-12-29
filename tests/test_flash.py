@@ -7,6 +7,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from conftest import FakeDisk
 from test_write import FakeTarget
+from test_mbn import make_mbn64
 from usbtool import firehose_write, flashpack, gpt, gpt_plan, oneclick, worker, writeplan
 
 DISK = 30000
@@ -27,6 +28,11 @@ class StockDisk(FakeDisk):
         primary, back = gpt.build_gpt(DISK, parts, count=28)
         self.data[:len(primary)] = primary
         self.data[-len(back):] = back
+        # AArch64 test device has valid 64-bit lower boot firmware.
+        for name, first, last in parts:
+            if name in ('tz', 'tzbak', 'hyp', 'hypbak'):
+                payload = make_mbn64(b'T' if name.startswith('tz') else b'H')
+                self.data[first*512:(last+1)*512] = payload.ljust((last-first+1)*512, b'\0')
         # 原厂 tz 与 tzbak 内容相同
         tz = dict((p[0], p) for p in parts).get('tz')
         tzbak = dict((p[0], p) for p in parts).get('tzbak')
@@ -285,7 +291,7 @@ class StaleLink:
         pass
 
 
-def test_worker_flash_refuses_device_already_in_firehose(tmp_path):
+def test_worker_flash_refuses_device_already_in_firehose(tmp_path, pack_dir, monkeypatch):
     loader = tmp_path / 'l.mbn'
     loader.write_bytes(b'x')
     made = []
@@ -294,7 +300,12 @@ def test_worker_flash_refuses_device_already_in_firehose(tmp_path):
         made.append(k)
         return StaleLink(*a, **k)
 
-    job = {'action': 'flash', 'mode': 'usb', 'pack_dir': 'x', 'phase': 'images', 'chunk': 16384, 'confirmed': True,
+    from usbtool import edl_link, policy
+    digest = edl_link.loader_digest(loader)
+    monkeypatch.setitem(policy.KNOWN_LOADERS, digest, 'test')
+    job = {'action': 'flash', 'mode': 'usb', 'pack_dir': str(pack_dir), 'phase': 'images', 'chunk': 16384, 'confirmed': True,
+           'port': '1-2', 'expected_manifest_sha256': flashpack.manifest_digest(pack_dir),
+           'loader_sha256': digest, 'expected_fingerprint': 'a'*64, 'expected_preparation_sha256': 'b'*64,
            'loader': str(loader), 'allow_unknown_loader': True}
     with pytest.raises(ValueError, match='拔插'):
         worker.run(job, link_factory=factory)
