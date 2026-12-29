@@ -1,0 +1,2 @@
+# bkerler/edl 固定到 RustSimHub 审查过的提交（GPLv3），只装本工具用到的依赖
+edlclient @ https://github.com/bkerler/edl/archive/1cda1a616748d608667b2d13b73a28d3197ceb45.tar.gz#sha256=00c50cf6eda58d1e2c47092f699f0eec6ca4e6f1e9b915db9e9a68db038286c5

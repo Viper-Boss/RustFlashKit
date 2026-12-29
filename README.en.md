@@ -58,7 +58,8 @@ From the repository root, use Python 3.12 and PowerShell. The build runs tests b
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-usb.txt
+.\.venv\Scripts\python.exe -m pip install --no-deps -r requirements-edl.txt
 .\build.ps1
 .\dist\RustSimHub-UsbTool-cli.exe selfcheck
 ```

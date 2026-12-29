@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# 在 Windows 上构建单文件 exe：先建 .venv 并装 requirements.txt，再运行本脚本。
+# 在 Windows 上构建单文件 exe：先按 README 在 .venv 中安装依赖，再运行本脚本。
 # 生成两个：RustSimHub-UsbTool.exe（图形界面）和 RustSimHub-UsbTool-cli.exe（控制台，命令行用时能看到输出）。
 $ErrorActionPreference = 'Stop'
 $py = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'

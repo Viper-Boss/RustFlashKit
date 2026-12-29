@@ -262,11 +262,14 @@ $key = Read-Host '输入签名私钥文件路径'
 在 Windows 项目根目录运行。项目要求 Python 3.10 或更新版本，建议使用带 tkinter 的 Python 3.12。
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-usb.txt
+.\.venv\Scripts\python.exe -m pip install --no-deps -r requirements-edl.txt
 .\.venv\Scripts\python.exe -m usbtool --help
 .\build.ps1
 ```
+
+上述命令只安装 Windows 版用到的依赖。`pip check` 会提示 edlclient 的五项依赖缺失（Exscript、Paramiko、Passlib、pylzma 和 Requests）。如需完整的上游 EDL 工具集，可在独立环境中执行 `pip install -r requirements.txt`，部分包可能需要本机编译器。
 
 `build.ps1` 先运行自动化测试，通过后用 PyInstaller 在 `dist/` 生成图形版和命令行版，并显示 SHA256。自动化测试不代表当前固件已完成实机启动验收。
 

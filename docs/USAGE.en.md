@@ -194,11 +194,14 @@ If a connection times out, make sure only one process controls the device and th
 From the repository root, use Python 3.12 with Tk support and PowerShell.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-usb.txt
+.\.venv\Scripts\python.exe -m pip install --no-deps -r requirements-edl.txt
 .\build.ps1
 .\dist\RustSimHub-UsbTool-cli.exe selfcheck
 ```
+
+The Windows build installs the libraries RustFlashKit uses and skips the rest of the upstream EDL suite. In this environment, `pip check` reports five missing edlclient dependencies (Exscript, Paramiko, Passlib, pylzma and Requests). To install the full suite, use `pip install -r requirements.txt` in a separate environment. Some packages may need a native compiler.
 
 The build script runs pytest before packaging the desktop and console executables into `dist`. Check the build output and `selfcheck` for a bundled proprietary loader. **Keep executables and packages containing that loader private.** See the [license](../LICENSE) and [component notices](../NOTICE.md).
 
