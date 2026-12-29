@@ -267,6 +267,9 @@ class Session:
             raise EdgeError('请先登录')
         return self.transport.post({**command, 'token': self.token}, uncertain_on_failure=uncertain)
 
+    def system_status(self):
+        return self._auth({'op': 'system_status'})
+
     def wifi_networks(self):
         return check_catalogue(self._auth({'op': 'wifi_networks'}))
 

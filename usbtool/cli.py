@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from . import backup, board_id, detect, dryrun, edl_link, emmc_life, flashpack, fleet, health, oneclick, paths, worker
+from . import backup, board_id, detect, dryrun, edl_link, emmc_life, firmware, flashpack, fleet, health, oneclick, paths, worker
 
 
 PROBE_TIMEOUT = 300  # 秒；与界面一致。工作进程自身另有看门狗
@@ -288,6 +288,10 @@ def main(argv):
     im.add_argument('pack')
     pv = sub.add_parser('pack-verify', help='离线核对签名和全部载荷，不导入、不解包')
     pv.add_argument('pack')
+    fw = sub.add_parser('firmware', help='离线核验双板型升级包或 131 公开初装包，按板号导出升级文件')
+    fw.add_argument('package')
+    fw.add_argument('--pcb', choices=list(firmware.PCB))
+    fw.add_argument('--output-dir', type=str, help='已有目录，拒绝覆盖')
     fl = sub.add_parser('flash', help='一键刷机（只支持 USB 方式）')
     fl.add_argument('--pack', required=True, help='.rshpack 文件')
     fl.add_argument('--loader', help='刷机包没带加载器时必须提供')
@@ -335,6 +339,18 @@ def main(argv):
             print(f'错误：{err}', file=sys.stderr)
             return 1
         print(f'已生成：{args.output}')
+        return 0
+    if args.command == 'firmware':
+        if bool(args.pcb) != bool(args.output_dir):
+            parser.error('--pcb 与 --output-dir 必须一起使用')
+        try:
+            if args.pcb:
+                print(firmware.export(args.package, firmware.PCB[args.pcb], args.output_dir))
+            else:
+                print(firmware.verify(args.package))
+        except (OSError, ValueError, flashpack.PackError) as err:
+            print(f'固件核对失败：{err}', file=sys.stderr)
+            return 1
         return 0
     if args.command == 'pack-verify':
         try:

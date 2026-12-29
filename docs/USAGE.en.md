@@ -1,10 +1,24 @@
-# RustFlashKit 0.2.0 for Windows
+# RustFlashKit 0.2.1 for Windows
 
 [Overview](../README.en.md) · [简体中文](USAGE.zh-CN.md)
 
 RustFlashKit works with MSM8916 USB Wi-Fi sticks and signed RustSimHub firmware. The desktop app uses Chinese labels. This guide includes the labels beside each action so you can find them on screen.
 
 **For a first inspection, start with 逐机体检.** This reads storage twice and saves a report. Use 分区备份 if you need recoverable images. **系统刷写 and the CLI commands `flash` and `write` can replace data on the stick.** Keep the device connected during a write and save anything you need before you start.
+
+## Dual-board update
+
+1. [Download the 1.235 bundle](https://github.com/Viper-Boss/RustSimHub/releases/download/firmware-kit-235/RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle). Use on ARM64 RustSimHub with database schema 6 and matching release trust. Supported markings are UFI001C_MB_V01 (4 GB) and UFI003_MB_V02 (4 or 8 GB). Back up first and update a linked NAS before the stick. Skip devices already on 1.235 or newer.
+2. In **系统刷写 → 双机型固件** select the .rshbundle. The tool checks the release hash and verifies both signed apps. To filter by the reported model, log in under **USB 配网** first, then click **读取已登录设备**. The device tree cannot prove the PCB revision. Confirm the exact printed marking, then **导出升级文件**. Offline selection works without a device.
+3. Select the exported .rshapp in the device web console under firmware updates. **打开 USB 升级页** opens the standard USB address after a successful device check. Verify the certificate and sign in separately. End active calls and review the on-device signature, version and compatibility preview before confirming. This tool does not install the application itself or change partitions.
+
+**Factory installation** uses a separate format. [131 preview and companion installer](https://github.com/Viper-Boss/RustSimHub/releases/tag/ufi001c-ab-131-preview) only cover compatible UFI001C V01 4 GB hardware. The firmware center can verify all nine images. Use the dedicated A/B installer for writing. The complete Windows factory-to-first-boot process remains unverified. Do not reinstall existing A/B devices, use this package on UFI003 or treat 131 as a direct path to 1.235. No public UFI003 factory package is included.
+
+```powershell
+.\RustSimHub-UsbTool-cli.exe firmware .\RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle
+.\RustSimHub-UsbTool-cli.exe firmware .\RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle --pcb UFI003_MB_V02 --output-dir .
+.\RustSimHub-UsbTool-cli.exe firmware .\RustSimHub-UFI001C-4GB-AB-131-preview.rshpack
+```
 
 ## Choose a connection
 

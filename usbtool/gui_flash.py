@@ -8,6 +8,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import detect, edl_link, flashpack, oneclick, theme
 from .theme import px
+from .gui_firmware import FirmwareDialog
 
 POLL_MS = 800
 CONFIRM_WORD = '确认刷机'
@@ -45,7 +46,9 @@ class FlashTab:
         bar.pack(fill='x', pady=px(5))
         self.import_button = theme.icon_button(bar, '导入固件包', 'package', self.import_pack)
         self.import_button.pack(side='right')
-        self.pack_label = ttk.Label(bar, text='尚未导入固件包', style='Title.TLabel', wraplength=px(540))
+        self.kit_button = ttk.Button(bar, text='双机型固件', command=self.open_firmware)
+        self.kit_button.pack(side='right', padx=px(8))
+        self.pack_label = ttk.Label(bar, text='尚未导入固件包', style='Title.TLabel', wraplength=px(390))
         self.pack_label.pack(side='left', fill='x', expand=True)
         self.pack_info = ttk.Label(frame, text='请选择已签名的 .rshpack 文件。', style='Muted.TLabel', wraplength=px(685))
         self.pack_info.pack(anchor='w', pady=(0, px(16)))
@@ -74,11 +77,12 @@ class FlashTab:
                          foreground=theme.ACCENT if i == index else theme.OK if i < index else theme.MUTED)
 
     def lock(self):
-        for button in (self.check_button, self.start_button, self.import_button):
+        for button in (self.check_button, self.start_button, self.import_button, self.kit_button):
             button.config(state='disabled')
 
     def unlock(self):
         self.import_button.config(state='normal')
+        self.kit_button.config(state='normal')
         for button in (self.check_button, self.start_button):
             button.config(state='normal' if self.manifest else 'disabled')
 
@@ -171,11 +175,29 @@ class FlashTab:
         self.importing = False
         self.unlock()
 
+    def open_firmware(self, path=None):
+        if not self.importing and not self.app.busy():
+            # Never leave a previous single-slot pack armed when selecting an upgrade.
+            self.manifest = self.manifest_sha = self.pack_dir = None
+            self.fingerprint = self.preparation = self.bound_loader = self.loader_sha = None
+            self.pack_label.config(text='尚未导入整机包')
+            self.pack_info.config(text='升级文件请在设备网页使用，勿点击开始刷写。')
+            self.state.set('固件中心不会执行 9008 写入。刷写单槽系统前请重新导入匹配的整机包。')
+            self.stage(0)
+            self.steps.config(state='normal')
+            self.steps.delete('1.0', 'end')
+            self.steps.config(state='disabled')
+            self.unlock()
+            FirmwareDialog(self.app, path)
+
     def import_pack(self):
         if self.importing or self.phase_index is not None or self.app.busy():
             return
-        path = filedialog.askopenfilename(title='选择刷机包', filetypes=[('RustSimHub 刷机包', '*.rshpack'), ('所有文件', '*.*')])
+        path = filedialog.askopenfilename(title='选择刷机包', filetypes=[('RustSimHub 固件', ('*.rshpack', '*.rshbundle')), ('所有文件', '*.*')])
         if not path:
+            return
+        if path.lower().endswith(('.rshbundle', '131-preview.rshpack')):
+            self.open_firmware(path)
             return
         self.importing = True
         self.lock()

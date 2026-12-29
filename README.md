@@ -14,6 +14,16 @@
 
 > 页面截图来自 Windows 桌面版，使用示例数据。编号数量不等于独立设备数量。界面为简体中文。
 
+## 一个升级包，两种板型
+
+[下载 Windows 0.2.1](https://github.com/Viper-Boss/RustFlashKit/releases/tag/v0.2.1) · [下载 RustSimHub 1.235 双机型升级包](https://github.com/Viper-Boss/RustSimHub/releases/download/firmware-kit-235/RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle) · [使用步骤](docs/USAGE.zh-CN.md#双机型升级)
+
+已经运行 RustSimHub 的设备，打开 **系统刷写 → 双机型固件**。工具会核验两份签名，按电路板丝印导出 UFI001C V01 或 UFI003 V02 对应的应用固件。请在设备网页确认升级。
+
+仍是原厂安卓的 UFI001C V01 4 GB 可查看 [131 初装预览包与专用工具](https://github.com/Viper-Boss/RustSimHub/releases/tag/ufi001c-ab-131-preview)。本次没有提供 UFI003 原厂初装镜像。
+
+<p align="center"><img src="docs/images/firmware.png" width="510" alt="RustFlashKit 0.2.1 · 双机型固件 / Firmware center"></p>
+
 ## 从只读体检开始
 
 1. [从源码构建](#本机构建)，打开 `dist\RustSimHub-UsbTool.exe`。在 **连接设置** 选择可信的 Firehose 加载器。仓库不包含高通专有加载器。
@@ -78,4 +88,4 @@ Set-Location .\dist
 
 ## 项目与许可
 
-当前桌面版 0.2.0 使用 Python、Tk 和 bkerler/edl，按 [GPL-3.0-only](LICENSE) 发布。分发时请附对应源码并遵守[第三方声明](NOTICE.md)。早期 adb/fastboot 工具的最后一版为 v0.5.0，可在历史提交 `6f6e8ae` 查看。
+当前桌面版 0.2.1 使用 Python、Tk 和 bkerler/edl，按 [GPL-3.0-only](LICENSE) 发布。分发时请附对应源码并遵守[第三方声明](NOTICE.md)。早期 adb/fastboot 工具的最后一版为 v0.5.0，可在历史提交 `6f6e8ae` 查看。

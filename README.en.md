@@ -14,6 +14,16 @@ Label each stick before connecting it. RustFlashKit keeps its inspection history
 
 > These screenshots show the Windows app with sample data. The UI is in Simplified Chinese. The English guide includes the matching on-screen labels. A label count can differ from the number of physical devices.
 
+## One download for two boards
+
+[Windows 0.2.1](https://github.com/Viper-Boss/RustFlashKit/releases/tag/v0.2.1) · [RustSimHub 1.235 dual-board update](https://github.com/Viper-Boss/RustSimHub/releases/download/firmware-kit-235/RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle) · [Instructions](docs/USAGE.en.md#dual-board-update)
+
+For devices already running RustSimHub, open **系统刷写 → 双机型固件**. The tool checks both signatures and exports the matching application for UFI001C V01 or UFI003 V02. Confirm the PCB revision and use the device web console for installation.
+
+For factory Android, see the [UFI001C V01 4 GB A/B 131 preview and dedicated installer](https://github.com/Viper-Boss/RustSimHub/releases/tag/ufi001c-ab-131-preview). There is no public UFI003 factory image in this release.
+
+<p align="center"><img src="docs/images/firmware.png" width="510" alt="RustFlashKit 0.2.1 · 双机型固件 / Firmware center"></p>
+
 ## Start with a read-only inspection
 
 1. [Build the app](#build-on-windows) and open `dist\RustSimHub-UsbTool.exe`. In **连接设置** (Connection settings), select a trusted Firehose loader. The repository does not include Qualcomm's proprietary loader.
@@ -78,4 +88,4 @@ The [English user guide](docs/USAGE.en.md) covers backups, eMMC wear estimates, 
 
 ## Project and licensing
 
-The current desktop tool, version 0.2.0, uses Python, Tk and bkerler/edl under [GPL-3.0-only](LICENSE). Include the corresponding source and observe the [third-party notices](NOTICE.md) when distributing. The earlier adb/fastboot tool ended at v0.5.0, available at commit `6f6e8ae`.
+The current desktop tool, version 0.2.1, uses Python, Tk and bkerler/edl under [GPL-3.0-only](LICENSE). Include the corresponding source and observe the [third-party notices](NOTICE.md) when distributing. The earlier adb/fastboot tool ended at v0.5.0, available at commit `6f6e8ae`.

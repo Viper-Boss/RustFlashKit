@@ -1,4 +1,4 @@
-# RustFlashKit 0.2.0 使用指南
+# RustFlashKit 0.2.1 使用指南
 
 [主页](../README.md) · [English](USAGE.en.md)
 
@@ -15,6 +15,20 @@ RustFlashKit 是面向 Windows 的 RustSimHub USB 工具，适用于高通 MSM89
 | 检查固件包与当前设备是否匹配 | [只读预检](#只读预检) | 9008，WinUSB | 只读设备，不重启 |
 | 安装系统 | [系统刷写](#系统刷写) | 9008，WinUSB | **替换原系统和数据** |
 | 按独立计划执行指定步骤 | [受限写入](#受限写入) | 执行写入时需要 9008 和 WinUSB | **仅命令行，可改写指定分区** |
+
+## 双机型升级
+
+1. [下载 1.235 双机型包](https://github.com/Viper-Boss/RustSimHub/releases/download/firmware-kit-235/RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle)。仅适用于已安装 RustSimHub 的 ARM64 设备，需信任对应发行密钥，数据库版本为 6。支持 UFI001C_MB_V01（4 GB）和 UFI003_MB_V02（4 或 8 GB）。先备份，如已关联 NAS 请先升级 NAS。已安装 1.235 或更新版本的设备无需重复操作。
+2. 打开 **系统刷写 → 双机型固件**，选择 .rshbundle。工具核对整个文件的摘要，逐份验证应用签名和载荷。要按系统报告的型号筛选，可先在 **USB 配网** 登录，再点 **读取已登录设备**。设备树无法证明实物版本，请按电路板上的完整丝印选择，点 **导出升级文件**。离线也可操作。
+3. 在设备网页的固件更新页选择导出的 .rshapp。成功读取设备后可点 **打开 USB 升级页**，核对证书并在浏览器单独登录。请先结束通话，核对设备端验签、版本及兼容性预览后再确认。工具不会自动安装或更改分区。
+
+**原厂安卓初装** 请查看 [UFI001C V01 4 GB 的 131 预览包与配套工具](https://github.com/Viper-Boss/RustSimHub/releases/tag/ufi001c-ab-131-preview)。固件中心可以核验全部 9 个镜像，写入须用专用 A/B 安装器。Windows 从原厂到首次开机的完整流程尚未验收。已有 A/B 系统勿重复初装，不能将该包用于 UFI003，也不能假设 131 能直接升级至 1.235。本次未提供 UFI003 公开整机包。
+
+```powershell
+.\RustSimHub-UsbTool-cli.exe firmware .\RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle
+.\RustSimHub-UsbTool-cli.exe firmware .\RustSimHub-1.235-UFI001C-UFI003-V02.rshbundle --pcb UFI003_MB_V02 --output-dir .
+.\RustSimHub-UsbTool-cli.exe firmware .\RustSimHub-UFI001C-4GB-AB-131-preview.rshpack
+```
 
 ## 启动与连接
 

@@ -1,6 +1,6 @@
 [project]
 name = "rustsimhub-usbtool"
-version = "0.2.0"
+version = "0.2.1"
 description = "RustFlashKit: MSM8916 USB diagnostics, verified backups and signed RustSimHub flashing"
 license = "GPL-3.0-only"
 requires-python = ">=3.10"
